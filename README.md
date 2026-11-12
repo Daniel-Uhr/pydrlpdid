@@ -1,4 +1,4 @@
-# pydrlpdid 0.9.0
+# pydrlpdid 0.9.1
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -225,6 +225,38 @@ result = DRLPDID(
 )
 ```
 
+The effect-stabilization design exposes three substantive sample choices.
+They are not cosmetic options: changing any one changes the estimand or its
+identifying comparison.
+
+```python
+# Dube et al. democracy application, CCC1
+ccc1 = DRLPDID(
+    estimation_method="dr-ipw",
+    non_absorbing="effect_stabilization",
+    stabilization_window=20,
+    switch_in="onset",              # reversals after entry remain eligible
+    control_pool="untreated_only",  # stable autocracies only
+    control_window="entry",         # no conditioning on future treatment
+)
+
+# CCC2 changes only the clean-control reach to t+h
+ccc2 = DRLPDID(
+    estimation_method="dr-ipw",
+    non_absorbing="effect_stabilization",
+    stabilization_window=20,
+    switch_in="onset",
+    control_pool="untreated_only",
+    control_window="horizon",
+)
+```
+
+The formal equation-(13) defaults remain `switch_in="sustained"`,
+`control_pool="stabilized_all"`, and `control_window="horizon"`. The three
+selectors are rejected for absorbing and first-entry designs rather than
+silently ignored. They are available in both `LPDID` and `DRLPDID` and are
+stored in result metadata.
+
 The compatibility defaults follow `diff-diff`: `history_policy="diff_diff"`
 and `left_censoring="keep_as_control_after_L"`. For a design that must never
 interpret an unobserved initial state as a transition, request
@@ -351,6 +383,43 @@ The certified result uses a prespecified single split and a fixed finite set
 of horizons. Population double robustness of the score must not be read as a
 generic DML inference theorem under one arbitrarily misspecified nuisance.
 
+Learners follow the scikit-learn protocol. The propensity learner must provide
+`fit()` and `predict_proba()` with a class labelled 1; the untreated-outcome
+learner must provide `fit()` and `predict()`. Pipelines and tree ensembles can
+therefore be used. With small panels, regularized logistic regression and a
+low-dimensional spline or ridge outcome regression are usually more stable
+than an unrestricted tree. Any outcome-informed tuning must occur inside the
+training complement of each outer fold (or be prespecified); tuning once on
+the full panel leaks information into held-out predictions.
+
+The optional `pydrlpdid.learners` module supplies a conservative reference
+pair for small panels. `NaturalSplineRidge` keeps intercept and binary calendar
+indicators linear and expands only continuous design columns. Preprocessing is
+fitted inside each outer training complement.
+
+```python
+from pydrlpdid import DRLPDID
+from pydrlpdid.learners import NaturalSplineRidge, make_ridge_logit
+
+result = DRLPDID(
+    estimation_method="dr-crossfit",
+    cross_fit_folds=3,
+    cross_fit_seed=77,
+    ps_learner=make_ridge_logit(seed=2026, C=1.0),
+    or_learner=NaturalSplineRidge(spline_df=4, alpha=10.0),
+    pscore_trim=0.02,
+).fit(
+    df, outcome="y", unit="id", time="year", treatment="treated",
+    covariates=["x1", "x2"], ylags=4,
+)
+```
+
+Fold selection must use only design support, never estimates or outcomes. A
+valid allocation keeps both local classes and every held-out calendar level in
+each relevant training complement. If no allocation satisfies this condition,
+reduce the fold count, simplify the time basis, or report the horizon as
+unsupported rather than searching for a favorable estimate.
+
 For parametric `DRLPDID` methods, `inference="cluster"` is the stacked
 M-estimation sandwich. The
 bread is the inverse Jacobian of the complete nuisance-and-ATT moment system;
@@ -412,14 +481,14 @@ Multiplier weights are selected with `bootstrap_weights="rademacher"`,
 `"mammen"`, or `"webb"`. Stochastic procedures record their seed, requested
 replications, and bootstrap diagnostics. Observation-level HC inference is
 not exposed because it ignores within-unit serial dependence in panel data.
-In `0.9.0`, `cluster_bootstrap` is explicitly experimental; use at least
+In `0.9.1`, `cluster_bootstrap` remains explicitly experimental; use at least
 999 replications for reported work and inspect its success diagnostics.
 
 The legacy `horizons=(-5, 10)` syntax and tuple-valued `post_window=(0, 10)`
 remain available for replication code. New code should use `pre_window`,
 integer `post_window`, and `aggregate_window`.
 
-See `FORMAL_SPEC_0.9.0.md`, `theory/THEORY_DR_AB_IPT_0.9.0.md`,
+See `FORMAL_SPEC_0.9.1.md`, `theory/THEORY_DR_AB_IPT_0.9.0.md`,
 `theory/THEORY_DR_CROSSFIT_0.9.0.md`, and `RUN_REPLICATION.md`.
 
 ## License

@@ -845,6 +845,9 @@ class _LPDIDEngine:
         clean_control: str = "not_yet_treated",
         nonabsorbing: bool = False,
         effect_stabilization: Optional[int] = None,
+        switch_in: str = "sustained",
+        control_pool: str = "stabilized_all",
+        control_window: str = "horizon",
         anticipation: int = 0,
         include_lagged_outcome_change: bool = False,
         n_lagged_outcome_changes: int = 0,
@@ -917,10 +920,26 @@ class _LPDIDEngine:
             raise ValueError(
                 "Use fixed_composition or no_composition, not both."
             )
-        # Certified equation (13) design for stabilized non-absorbing treatment.
-        self.control_pool = "stabilized_all"
-        self.switch_in = "sustained"
-        self.control_window = "horizon"
+        self.switch_in = str(switch_in).lower()
+        self.control_pool = str(control_pool).lower()
+        self.control_window = str(control_window).lower()
+        if self.switch_in not in {"sustained", "onset"}:
+            raise ValueError("switch_in must be 'sustained' or 'onset'.")
+        if self.control_pool not in {"stabilized_all", "untreated_only"}:
+            raise ValueError(
+                "control_pool must be 'stabilized_all' or 'untreated_only'."
+            )
+        if self.control_window not in {"horizon", "entry"}:
+            raise ValueError("control_window must be 'horizon' or 'entry'.")
+        if self.clean_control != "stabilized" and (
+            self.switch_in != "sustained"
+            or self.control_pool != "stabilized_all"
+            or self.control_window != "horizon"
+        ):
+            raise ValueError(
+                "switch_in, control_pool, and control_window are defined only "
+                "for the effect-stabilization non-absorbing design."
+            )
         self.support_policy = str(support_policy).lower()
         if self.support_policy not in {"strict", "supported_subset"}:
             raise ValueError("support_policy must be 'strict' or 'supported_subset'.")
@@ -1319,8 +1338,21 @@ class _LPDIDEngine:
             ),
             "absorb_columns": tuple(self.absorb_columns),
             "nonabsorbing_certified": bool(self.clean_control == "stabilized"),
+            "nonabsorbing_switch_in": (
+                self.switch_in if self.clean_control == "stabilized" else None
+            ),
+            "nonabsorbing_control_pool": (
+                self.control_pool if self.clean_control == "stabilized" else None
+            ),
+            "nonabsorbing_control_window": (
+                self.control_window if self.clean_control == "stabilized" else None
+            ),
             "treatment_design": (
-                "recurrent_sustained_switch_in"
+                (
+                    "recurrent_sustained_switch_in"
+                    if self.switch_in == "sustained"
+                    else "recurrent_onset_switch_in"
+                )
                 if self.clean_control == "stabilized"
                 else ("first_entry_switch_in" if self.clean_control == "first_entry" else "absorbing_staggered")
             ),
@@ -1490,7 +1522,7 @@ class _LPDIDEngine:
             label += " [non-absorbing]"
 
         metadata = {
-            "package_version": "0.9.0",
+            "package_version": "0.9.1",
             "estimator_identity": (
                 "dube_2025_lpdid_ra"
                 if self.target_estimand == "ra"

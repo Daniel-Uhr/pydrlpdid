@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.1
+
+- Exposes the application-level switching selectors `switch_in`,
+  `control_pool`, and `control_window` in both `LPDID` and `DRLPDID`.
+  Their formal defaults remain sustained entry, all stabilized local stayers,
+  and horizon-specific control cleanliness.
+- Rejects non-default switching selectors outside the effect-stabilization
+  design instead of silently ignoring them, and records every selector in
+  result metadata.
+- Corrects the placebo-history recursion from `max(L,j)` to `L+j-1` periods
+  and matches the CCC1/CCC2 democracy specifications in Dube et al. to
+  numerical precision.
+- Documents the scikit-learn learner contract for `dr-crossfit` and the need
+  to perform outcome-informed tuning inside each outer training fold.
+- Adds optional public reference learners in `pydrlpdid.learners`: an
+  unweighted L2-logit propensity model and a ridge-regularized natural-spline
+  outcome model that leaves binary calendar indicators linear.
+- Adds a critical equivalence-and-efficiency assessment that separates local
+  DR score identities from the complete CSX efficient moment system and
+  records the additional theory required for a nonabsorbing path-system
+  extension.
+
 ## 0.9.0
 
 - Adds `estimation_method="dr-crossfit"` with explicit

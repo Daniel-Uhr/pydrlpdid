@@ -497,7 +497,11 @@ def precompute_ccs(
 
     out["CCS_m1"] = out["CCS_0"]
     for h in range(2, max_pre + 1):
-        win = max(int(effect_stabilization), h)
+        # figure_4.do builds CCS_mh recursively as
+        # CCS_m(h-1)[t] * CCS_m(h-1)[t-1]. Starting from an L-period
+        # CCS_0 history, the union therefore reaches back L+h-1 periods.
+        # Using max(L, h) understates the required history for every h>1.
+        win = int(effect_stabilization) + int(h) - 1
         ok = pd.Series(True, index=out.index)
         for k in range(1, win + 1):
             z = lag(out, unit, "D_treat", k)
@@ -622,20 +626,11 @@ def build_local_sample(
         # controls by CCS_mj; using CCS_0 for leads would admit events whose
         # required pre-history is incomplete or contaminated.
         treated_ccs_col = "CCS_0" if h >= 0 else f"CCS_m{abs(h)}"
-        treat_mask = (s["D_treat"] == 1) & ((s[treated_ccs_col] == 1) if h < 0 else True)
-        if h < 0:
-            treat_mask = (s["D_treat"] == 1)
-            for j in range(1, max(int(effect_stabilization), -h) + 1):
-                prior = lag(s, unit, "_treat", j)
-                if history_policy == "diff_diff":
-                    prior = prior.fillna(0)
-                treat_mask = treat_mask & (prior == 0)
-        if h >= 0:
-            for j in range(1, int(effect_stabilization) + 1):
-                prior = lag(s, unit, "_treat", j)
-                if history_policy == "diff_diff":
-                    prior = prior.fillna(0)
-                treat_mask = treat_mask & (prior == 0)
+        # Use the precomputed no-transition indicator literally.  Requiring
+        # every lagged treatment *level* to equal zero is stronger in panels
+        # with missing treatment observations and does not match figure_4.do,
+        # whose condition is abs(L^k.D.dem)!=1.
+        treat_mask = (s["D_treat"] == 1) & (s[treated_ccs_col] == 1)
         # Exclude phantom switches created by missing raw treatment.
         if "_treat_obs" in s.columns:
             treat_mask = treat_mask & (s["_treat_obs"] == 1)

@@ -30,6 +30,9 @@ class LPDID:
         rank_deficient_action: str = "warn",
         non_absorbing: Optional[str] = None,
         stabilization_window: Optional[int] = None,
+        switch_in: str = "sustained",
+        control_pool: str = "stabilized_all",
+        control_window: str = "horizon",
         df_convention: str = "cluster",
         *,
         inference: str = "cluster",
@@ -78,6 +81,26 @@ class LPDID:
             raise ValueError(
                 "Non-absorbing LP-DiD requires control_group='clean'."
             )
+        switch_in = str(switch_in).lower()
+        control_pool = str(control_pool).lower()
+        control_window = str(control_window).lower()
+        if switch_in not in {"sustained", "onset"}:
+            raise ValueError("switch_in must be 'sustained' or 'onset'.")
+        if control_pool not in {"stabilized_all", "untreated_only"}:
+            raise ValueError(
+                "control_pool must be 'stabilized_all' or 'untreated_only'."
+            )
+        if control_window not in {"horizon", "entry"}:
+            raise ValueError("control_window must be 'horizon' or 'entry'.")
+        if non_absorbing != "effect_stabilization" and (
+            switch_in != "sustained"
+            or control_pool != "stabilized_all"
+            or control_window != "horizon"
+        ):
+            raise ValueError(
+                "switch_in, control_pool, and control_window are defined only "
+                "for non_absorbing='effect_stabilization'."
+            )
         if df_convention not in {"cluster"}:
             raise NotImplementedError(
                 "The public LPDID API currently certifies "
@@ -98,6 +121,9 @@ class LPDID:
         self.rank_deficient_action = rank_deficient_action
         self.non_absorbing = non_absorbing
         self.stabilization_window = stabilization_window
+        self.switch_in = switch_in
+        self.control_pool = control_pool
+        self.control_window = control_window
         self.df_convention = df_convention
         self.inference = inference
         self.small_sample_correction = small_sample_correction
@@ -254,6 +280,9 @@ class LPDID:
             clean_control=self._clean_control(),
             nonabsorbing=(self.non_absorbing is not None),
             effect_stabilization=self.stabilization_window,
+            switch_in=self.switch_in,
+            control_pool=self.control_pool,
+            control_window=self.control_window,
             include_lagged_outcome_change=bool(dylags),
             n_lagged_outcome_changes=int(dylags),
             n_lagged_outcome_levels=int(ylags),
@@ -317,6 +346,9 @@ class LPDID:
                 "reweight": self.reweight,
                 "no_composition": self.no_composition,
                 "pmd": self.pmd,
+                "switch_in": self.switch_in,
+                "control_pool": self.control_pool,
+                "control_window": self.control_window,
                 "pre_window": self.pre_window,
                 "post_window": self.post_window,
                 "df_convention": self.df_convention,
@@ -369,6 +401,7 @@ class LPDID:
             "pre_window", "post_window", "control_group", "reweight",
             "no_composition", "pmd", "alpha", "cluster",
             "rank_deficient_action", "non_absorbing", "stabilization_window",
+            "switch_in", "control_pool", "control_window",
             "df_convention", "inference", "small_sample_correction",
             "bootstrap_weights", "n_bootstrap", "seed", "history_policy",
             "left_censoring", "pre_aggregation", "post_aggregation",

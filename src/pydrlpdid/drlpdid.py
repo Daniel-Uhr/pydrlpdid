@@ -1775,6 +1775,9 @@ class DRLPDID:
         rank_deficient_action: str = "warn",
         non_absorbing: Optional[str] = None,
         stabilization_window: Optional[int] = None,
+        switch_in: str = "sustained",
+        control_pool: str = "stabilized_all",
+        control_window: str = "horizon",
         df_convention: str = "cluster",
         *,
         inference: str = "cluster",
@@ -2058,6 +2061,26 @@ class DRLPDID:
                 self.clean_control = "stabilized"
                 self.effect_stabilization = L
         self.control_group = requested_control
+        self.switch_in = str(switch_in).lower()
+        self.control_pool = str(control_pool).lower()
+        self.control_window = str(control_window).lower()
+        if self.switch_in not in {"sustained", "onset"}:
+            raise ValueError("switch_in must be 'sustained' or 'onset'.")
+        if self.control_pool not in {"stabilized_all", "untreated_only"}:
+            raise ValueError(
+                "control_pool must be 'stabilized_all' or 'untreated_only'."
+            )
+        if self.control_window not in {"horizon", "entry"}:
+            raise ValueError("control_window must be 'horizon' or 'entry'.")
+        if non_absorbing_mode != "effect_stabilization" and (
+            self.switch_in != "sustained"
+            or self.control_pool != "stabilized_all"
+            or self.control_window != "horizon"
+        ):
+            raise ValueError(
+                "switch_in, control_pool, and control_window are defined only "
+                "for non_absorbing='effect_stabilization'."
+            )
         self.cluster = cluster
         self.history_policy = str(history_policy).lower()
         if self.history_policy not in {"observed", "diff_diff"}:
@@ -2188,7 +2211,7 @@ class DRLPDID:
             )
         if self.inference == "cluster_bootstrap":
             warnings.warn(
-                "cluster_bootstrap is experimental in pydrlpdid 0.9.0. "
+                "cluster_bootstrap is experimental in pydrlpdid 0.9.1. "
                 "Use at least 999 replications for reported results and "
                 "inspect bootstrap success diagnostics.",
                 UserWarning,
@@ -2232,9 +2255,6 @@ class DRLPDID:
         self.ps_time_varying_slopes = False
         self.ps_clip = None
         self.lag_covariates = False
-        self.control_pool = "stabilized_all"
-        self.switch_in = "sustained"
-        self.control_window = "horizon"
         self.time_policy = "calendar"
         self.results_ = None
         self.is_fitted_ = False
@@ -3007,7 +3027,7 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.9.0",
+            "package_version": "0.9.1",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3088,6 +3108,18 @@ class DRLPDID:
             "clean_control_rule": self.clean_control,
             "non_absorbing": self.non_absorbing,
             "stabilization_window": self.effect_stabilization,
+            "nonabsorbing_switch_in": (
+                self.switch_in
+                if self.non_absorbing == "effect_stabilization" else None
+            ),
+            "nonabsorbing_control_pool": (
+                self.control_pool
+                if self.non_absorbing == "effect_stabilization" else None
+            ),
+            "nonabsorbing_control_window": (
+                self.control_window
+                if self.non_absorbing == "effect_stabilization" else None
+            ),
             "horizons": (-max_pre, max_post),
             "evaluated_horizons": (-max_pre, max_post),
             "pre_window": max_pre,

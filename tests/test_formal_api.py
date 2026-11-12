@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from pydrlpdid import DRLPDID, __version__
+from pydrlpdid import DRLPDID, LPDID, __version__
 from pydrlpdid._errors import JacobianError
 from pydrlpdid._inference import stacked_influence
 from pydrlpdid._panel_utils import (
@@ -54,7 +54,7 @@ def switching_panel():
 
 class FormalAPITests(unittest.TestCase):
     def test_version_and_constructor_are_narrow(self):
-        self.assertEqual(__version__, "0.9.0")
+        self.assertEqual(__version__, "0.9.1")
         parameters = set(inspect.signature(DRLPDID).parameters)
         self.assertEqual(
             parameters,
@@ -68,6 +68,9 @@ class FormalAPITests(unittest.TestCase):
                 "df_convention",
                 "non_absorbing",
                 "stabilization_window",
+                "switch_in",
+                "control_pool",
+                "control_window",
                 "horizons",
                 "post_window",
                 "aggregate_window",
@@ -105,6 +108,44 @@ class FormalAPITests(unittest.TestCase):
         with self.assertRaises(ValueError):
             DRLPDID(design="switching", stabilization_window=4,
                      control_group="never_treated")
+        with self.assertRaisesRegex(ValueError, "defined only"):
+            DRLPDID(switch_in="onset")
+        with self.assertRaisesRegex(ValueError, "defined only"):
+            LPDID(control_pool="untreated_only")
+
+    def test_application_switching_selectors_are_public_and_recorded(self):
+        lpdid = LPDID(
+            non_absorbing="effect_stabilization",
+            stabilization_window=2,
+            switch_in="onset",
+            control_pool="untreated_only",
+            control_window="entry",
+        )
+        params = lpdid.get_params()
+        self.assertEqual(params["switch_in"], "onset")
+        self.assertEqual(params["control_pool"], "untreated_only")
+        self.assertEqual(params["control_window"], "entry")
+
+        result = DRLPDID(
+            estimation_method="ra",
+            pre_window=2,
+            post_window=2,
+            non_absorbing="effect_stabilization",
+            stabilization_window=2,
+            switch_in="onset",
+            control_pool="untreated_only",
+            control_window="entry",
+            left_censoring="drop",
+            horizon_failure_policy="continue",
+        ).fit(
+            switching_panel(), outcome="y", unit="id", time="time",
+            treatment="w",
+        )
+        self.assertEqual(result.metadata["nonabsorbing_switch_in"], "onset")
+        self.assertEqual(
+            result.metadata["nonabsorbing_control_pool"], "untreated_only"
+        )
+        self.assertEqual(result.metadata["nonabsorbing_control_window"], "entry")
 
     def test_all_methods_share_the_supported_stack(self):
         df = absorbing_panel()
@@ -300,6 +341,26 @@ class FormalAPITests(unittest.TestCase):
         self.assertIn((0, 4), events_h2)
         self.assertIn((4, 5), events_h2)
         self.assertNotIn((3, 5), events_h2)  # reverses before t+2
+
+        h2_application = build_local_sample(
+            prepared, "y", "id", "time", 2, -1, "stabilized", 2, [],
+            control_pool="untreated_only", switch_in="onset",
+            control_window="entry",
+        )
+        application_events_h2 = set(
+            map(
+                tuple,
+                h2_application.loc[
+                    h2_application["D_local"].eq(1), ["id", "time"]
+                ].to_numpy(),
+            )
+        )
+        self.assertIn((3, 5), application_events_h2)
+        application_controls_t5 = h2_application.loc[
+            h2_application["D_local"].eq(0) & h2_application["time"].eq(5),
+            ["id", "_treat"],
+        ]
+        self.assertFalse((application_controls_t5["_treat"] == 1).any())
 
         controls_t5 = h2.loc[
             h2["D_local"].eq(0) & h2["time"].eq(5), ["id", "_treat"]
