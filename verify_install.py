@@ -1,4 +1,4 @@
-"""Minimal post-installation check for pydrlpdid 0.8.1."""
+"""Minimal post-installation check for pydrlpdid 0.9.0."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 import pydrlpdid
 from pydrlpdid import DRLPDID, LPDID
 
-EXPECTED_VERSION = "0.8.1"
+EXPECTED_VERSION = "0.9.0"
 
 
 def main() -> int:

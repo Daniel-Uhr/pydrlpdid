@@ -1,9 +1,10 @@
-# pydrlpdid 0.8.1
+# pydrlpdid 0.9.0
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
 API contains RA, IPW, IPT, DR-IPW, and DR-IPT estimators on one common
-horizon-specific comparison stack.
+horizon-specific comparison stack, plus approximate-balancing, augmented
+approximate-balancing, and cluster-cross-fitted orthogonal-score extensions.
 
 ## Install
 
@@ -247,16 +248,111 @@ replication of pre-rc6 notebooks.
 - `ipw`: logit inverse-probability weighting;
 - `ipt`: inverse-probability tilting;
 - `dr-ipw`: logit-based doubly robust estimation;
-- `dr-ipt`: IPT/WLS doubly robust estimation.
+- `dr-ipt`: IPT/WLS doubly robust estimation;
+- `ab-ipt`: regularized approximate inverse-probability tilting;
+- `dr-ab-ipt`: outcome-regression-augmented approximate tilting;
+- `dr-crossfit`: cross-fitted doubly robust score with explicit
+  propensity and untreated-outcome learners.
+
+For a logistic basis, `ipt` is the exact CBPS-DiD estimator of
+[Li and Matsushita (2025)](https://arxiv.org/abs/2508.02097) applied to each
+supported local horizon. It should not be counted as a separate estimator from
+CBPS-DiD in benchmark tables. Exact `dr-ipt` uses their odds-weighted auxiliary
+outcome regression; when the outcome basis is nested in the balancing basis,
+`ipt` and `dr-ipt` are point-identical and share the same uncorrected influence
+function. An independent published-formula oracle is included in
+`tests/test_li_matsushita_cbps_oracle.py`.
 
 `LPDID` is the Dube et al. literature estimator (`vw`, `rw`, and `ra`, selected
 through `reweight` and the supplied controls). `DRLPDID` contains the article's
-RA, IPW, IPT, DR-IPW, and DR-IPT extensions. All five target the equally
-weighted ATT on the same supported semiparametric stack; `DRLPDID` therefore
-does not expose a binary `reweight` option. Only `dr-ipw` and `dr-ipt` are
-doubly robust. RA, IPW, and IPT are single-model components and benchmarks.
+RA, IPW, IPT, DR-IPW, and DR-IPT extensions, together with
+approximate-balancing and cross-fitted variants. They target the equally weighted ATT on
+the same supported semiparametric stack; `DRLPDID` therefore does not expose a
+binary `reweight` option. `dr-ipw` and `dr-ipt` carry the package's classical
+parametric double-robustness claim without additional penalty-rate conditions.
+RA, IPW, and IPT are single-model components and benchmarks.
 
-For `DRLPDID`, `inference="cluster"` is the stacked M-estimation sandwich. The
+The two approximate-balancing methods require exactly one declared penalty
+rule. `balance_penalty=lambda` is fixed: it stabilizes the weights and
+`dr-ab-ipt` retains the outcome-regression route, but the propensity route is
+not claimed. The theoretically certified alternative is
+`balance_penalty_rate=(c,a)`, which sets `lambda_h=c*G_h**(-a)` using the
+number of independent inference clusters in the local horizon. Version 0.9.0
+requires `c>0` and `a>0.5`; under the documented fixed-dimensional, overlap,
+and log-linear-odds assumptions this restores the propensity route and
+first-order equivalence to exact DR-IPT. Neither finite-sample MSE dominance
+nor an optimal `c` is claimed. Both rules are scale invariant, penalize only
+covariate slopes, and preserve exact intercept and calendar margins.
+
+```python
+approximate = DRLPDID(
+    estimation_method="ab-ipt",
+    pre_window=5,
+    post_window=25,
+    balance_penalty=1e-3,  # fixed-penalty stability analysis
+).fit(df, outcome="y", unit="id", time="year",
+      treatment="treated", covariates=["x1", "x2"])
+
+augmented = DRLPDID(
+    estimation_method="dr-ab-ipt",
+    pre_window=5,
+    post_window=25,
+    balance_penalty_rate=(1.0, 0.75),  # lambda_h=G_h^(-3/4)
+).fit(df, outcome="y", unit="id", time="year",
+      treatment="treated", covariates=["x1", "x2"])
+```
+
+### Cross-fitted DR score
+
+`dr-crossfit` accepts scikit-learn-compatible learner templates. The package
+deep-copies each template within each fold, fits the propensity on the training
+risk set, fits the outcome model on training clean controls only, and evaluates
+the Chang (2020) panel score out of fold. Install the optional reference learner
+dependency with `python -m pip install -e ".[crossfit]"`, or provide compatible
+learners from another library.
+
+```python
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingRegressor
+from pydrlpdid import DRLPDID
+
+crossfit = DRLPDID(
+    estimation_method="dr-crossfit",
+    pre_window=5,
+    post_window=10,
+    cluster="state",
+    cross_fit_folds=5,
+    cross_fit_seed=2026,
+    ps_learner=HistGradientBoostingClassifier(max_iter=100),
+    or_learner=HistGradientBoostingRegressor(max_iter=100),
+    pscore_trim=0.01,  # explicit sensitivity choice; None means no clipping
+    inference="multiplier",
+    bootstrap_weights="webb",
+    n_bootstrap=999,
+    seed=2027,
+).fit(
+    df, outcome="y", unit="county", time="year",
+    treatment="treated", covariates=["x1", "x2"],
+)
+```
+
+An explicit integer `cross_fit_seed` is required. The fold member is the
+declared inference cluster (`state` above), or the
+physical panel unit when `cluster=None`. One allocation is frozen before
+nuisance fitting and reused for every horizon; rows are never split locally.
+The point functional remains doubly robust. Root-cluster DML inference requires
+both nuisance estimates to obey the stated consistency and product-rate
+conditions; cross-fitting alone does not provide uniformly valid inference
+when one nuisance converges to an arbitrary misspecified limit. Propensity
+clipping is never hidden: `pscore_trim=None` is the default and a boundary
+prediction then fails explicitly.
+
+The certified result uses a prespecified single split and a fixed finite set
+of horizons. Population double robustness of the score must not be read as a
+generic DML inference theorem under one arbitrarily misspecified nuisance.
+
+For parametric `DRLPDID` methods, `inference="cluster"` is the stacked
+M-estimation sandwich. The
 bread is the inverse Jacobian of the complete nuisance-and-ATT moment system;
 the meat is formed from cluster-summed empirical scores. The default
 `small_sample_correction="cr1"` multiplies the variance by
@@ -265,10 +361,38 @@ actually fitted. Set it to `"none"` for the uncorrected sandwich. Pointwise
 tests use Student `t` reference tails with `G-1` degrees of freedom. The bread,
 meat provenance, parameter count, cluster count, Jacobian rank, and condition
 number are audited by tests and compact diagnostics are retained in metadata.
+For `dr-crossfit`, inference instead uses the out-of-fold orthogonal-score
+influence contribution, summed at the declared cluster level; CR1 counts only
+the target moment (`K=1`), not an undefined number of learner parameters.
 
 `LPDID(small_sample_correction="method_default")` reproduces the
 method-specific `diff-diff` covariance convention; explicit `"cr1"` and
 `"none"` remain available.
+
+`DRLPDID` fails closed by default when a horizon-specific nuisance model or
+certified sandwich cannot be estimated. For an explicitly discontinuous event
+path, set `horizon_failure_policy="continue"`. The failed horizon is retained
+as a NaN row with `horizon_status="failed"`, its exception is stored in
+`result.metadata["failed_horizons"]`, and later horizons are attempted.
+Multiplier bands use only successfully estimated horizons. An equal-horizon or
+event-weighted scalar that requests a failed horizon is not silently redefined
+over the remaining horizons.
+
+```python
+result = DRLPDID(
+    estimation_method="dr-ipt",
+    pre_window=5,
+    post_window=25,
+    horizon_failure_policy="continue",
+).fit(
+    df,
+    outcome="y",
+    unit="id",
+    time="year",
+    first_treat="first_treat",
+    covariates=["x1", "x2"],
+)
+```
 
 `cluster` may equal the panel-unit column or name a coarser grouping such as
 state for a county panel. Coarser clustering is accepted only when each panel
@@ -288,14 +412,15 @@ Multiplier weights are selected with `bootstrap_weights="rademacher"`,
 `"mammen"`, or `"webb"`. Stochastic procedures record their seed, requested
 replications, and bootstrap diagnostics. Observation-level HC inference is
 not exposed because it ignores within-unit serial dependence in panel data.
-In `0.8.1`, `cluster_bootstrap` is explicitly experimental; use at least
+In `0.9.0`, `cluster_bootstrap` is explicitly experimental; use at least
 999 replications for reported work and inspect its success diagnostics.
 
 The legacy `horizons=(-5, 10)` syntax and tuple-valued `post_window=(0, 10)`
 remain available for replication code. New code should use `pre_window`,
 integer `post_window`, and `aggregate_window`.
 
-See `FORMAL_SPEC_0.8.1.md`, `MIGRATION_0.8.0.md`, and `RUN_REPLICATION.md`.
+See `FORMAL_SPEC_0.9.0.md`, `theory/THEORY_DR_AB_IPT_0.9.0.md`,
+`theory/THEORY_DR_CROSSFIT_0.9.0.md`, and `RUN_REPLICATION.md`.
 
 ## License
 

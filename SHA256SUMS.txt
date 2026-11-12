@@ -6,3 +6,4 @@ a3db539fb861364180c48b89a871005c319550fe40bb83877a556c784297e02c  dist/pydrlpdid
 b0a6a01b2b8ab32ab6f2dbb588df0e2404eab378f7f1ffa925b6882162bd2e8e  dist/pydrlpdid-0.8.0rc6-py3-none-any.whl
 8d22578fb9805423a80b01990b68bc8fd66cf04237edd87e89aec96b6a88f395  dist/pydrlpdid-0.8.0rc7-py3-none-any.whl
 92c76c445714474cefcadd84cec28288069e683ed324902abcaaabce14b64537  dist/pydrlpdid-0.8.1-py3-none-any.whl
+7b6ef86272b939390895a4f646519a5c29da8a02419c32eb4f1168895907b5e1  dist/pydrlpdid-0.9.0-py3-none-any.whl

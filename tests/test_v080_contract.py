@@ -671,6 +671,9 @@ def test_cluster_bootstrap_is_available_for_all_dr_api_methods(method):
     assert result.bootstrap_n_requested == 3
     assert result.bootstrap_n_successful >= 2
     assert result.bootstrap_failure_rate <= 1 / 3
+    base = result.event_study.set_index("horizon").loc[-1]
+    assert np.isnan(base["se"])
+    assert np.isnan(base["p_value"])
 
 
 def _nested_cluster_panel():

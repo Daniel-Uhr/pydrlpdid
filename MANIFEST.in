@@ -1,0 +1,4 @@
+include FORMAL_SPEC_0.9.0.md
+include CHANGELOG.md
+include CITATION.cff
+recursive-include theory *.md

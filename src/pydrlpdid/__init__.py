@@ -8,13 +8,15 @@ Estimators
 DRLPDID
     Doubly-robust LP-DiD. For each horizon-specific clean-control stack it
     estimates a local clean-history outcome regression and/or a local treatment
-    propensity score. Five estimator identities are exposed:
+    propensity score. Estimator identities include:
 
     * ``'ra'``  — regression adjustment (outcome model only).
     * ``'ipw'`` — logit inverse-probability weighting.
     * ``'ipt'`` — inverse-probability tilting.
     * ``'dr-ipw'`` — logit-based doubly robust estimation.
     * ``'dr-ipt'`` — improved IPT--WLS doubly robust estimation (default).
+    * ``'dr-crossfit'`` — cross-fitted orthogonal DR score with explicit
+      user-supplied nuisance learners.
 
     Inference is influence-function based, with a multiplier bootstrap for
     simultaneous event-study bands; clustering is at the unit level.
@@ -58,7 +60,7 @@ from ._errors import (DRLPDIDError, PanelValidationError, TreatmentValidationErr
                       SupportError, NuisanceConvergenceError, JacobianError,
                       InferenceError, ExperimentalFeatureError)
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 __all__ = [
     "DRLPDID",

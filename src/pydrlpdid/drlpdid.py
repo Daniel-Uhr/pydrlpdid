@@ -1,9 +1,9 @@
 """Formal semiparametric DR-LP-DiD estimator.
 
 Each reported horizon is estimated on the clean local event stack defined in
-the paper. Five estimator identities share that stack: regression adjustment,
-logit IPW, inverse-probability tilting, logit-based doubly robust estimation,
-and the improved IPT--WLS doubly robust estimator.
+the paper. In addition to the five established estimator identities, the
+package exposes regularized approximate-balancing and cluster-cross-fitted
+orthogonal-score estimators with explicit theoretical scope conditions.
 
 The public API exposes only the two causal designs established in the paper:
 absorbing staggered adoption and sustained switch-ins. Inference clusters at
@@ -54,6 +54,13 @@ from ._panel_utils import (
 )
 from ._results import DRLPDIDResults
 from ._aggregation import horizon_aggregate, normalize_aggregations
+from ._crossfit import (
+    assign_member_folds,
+    classifier_probability,
+    fresh_learner,
+    learner_parameters,
+    regression_prediction,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +99,12 @@ class LocalPSResult:
     success: bool
     optimizer_result: object = None
     balance_error: float = np.nan
+    penalized_score_error: float = np.nan
+    balance_penalty: float = 0.0
+    penalty_diagonal: Optional[np.ndarray] = None
+    raw_balance_moments: Optional[np.ndarray] = None
+    unpenalized_balance_error: float = np.nan
+    penalized_balance_error: float = np.nan
     column_names: Tuple[str, ...] = ()
     dropped_columns: Tuple[str, ...] = ()
 
@@ -348,6 +361,61 @@ def _overlap_diagnostics(
     }
 
 
+def _tilting_diagnostics(
+    fit: LocalPSResult, d: np.ndarray, odds: np.ndarray
+) -> dict:
+    """Report balance and regularization diagnostics for a tilting fit."""
+    X = np.asarray(fit.exog, dtype=float)
+    d = np.asarray(d, dtype=float)
+    odds = np.asarray(odds, dtype=float)
+    treated_mean = np.mean(X[d == 1], axis=0)
+    control_mean = np.average(X[d == 0], axis=0, weights=odds[d == 0])
+    mean_difference = treated_mean - control_mean
+    scale = np.std(X, axis=0, ddof=0)
+    standardized = np.divide(
+        mean_difference,
+        scale,
+        out=np.zeros_like(mean_difference),
+        where=scale > np.finfo(float).eps,
+    )
+    penalty_diagonal = np.asarray(
+        fit.penalty_diagonal
+        if fit.penalty_diagonal is not None
+        else np.zeros(X.shape[1]),
+        dtype=float,
+    )
+    penalized = penalty_diagonal > 0.0
+    unpenalized = ~penalized
+
+    def _max_abs(values, mask):
+        return float(np.max(np.abs(values[mask]))) if np.any(mask) else 0.0
+
+    return {
+        "ipt_balance_error": float(fit.balance_error),
+        "tilting_penalized_score_error": float(fit.penalized_score_error),
+        "balance_penalty": float(fit.balance_penalty),
+        "balance_max_abs_mean_difference": float(np.max(np.abs(mean_difference))),
+        "balance_max_abs_standardized_difference": _max_abs(
+            standardized, penalized
+        ),
+        "balance_l2_standardized_difference": float(
+            np.linalg.norm(standardized[penalized]) if np.any(penalized) else 0.0
+        ),
+        "balance_unpenalized_max_abs_difference": _max_abs(
+            mean_difference, unpenalized
+        ),
+        "balance_penalized_max_abs_difference": _max_abs(
+            mean_difference, penalized
+        ),
+        "balance_penalized_columns": tuple(
+            name for name, flag in zip(fit.column_names, penalized) if flag
+        ),
+        "balance_exact_columns": tuple(
+            name for name, flag in zip(fit.column_names, unpenalized) if flag
+        ),
+    }
+
+
 def _sandwich_diagnostics(influence: dict) -> dict:
     """Return compact, serializable diagnostics for a stacked sandwich."""
     covariance = np.asarray(influence["covariance"], dtype=float)
@@ -558,12 +626,18 @@ def _fit_ps_ipt(
     ps_clip: Tuple[float, float],
     add_time_fe: bool = False,
     time_varying_slopes: bool = False,
+    balance_penalty: float = 0.0,
 ) -> tuple:
-    """Fit a local propensity score via inverse probability tilting (IPT).
+    """Fit exact or regularized approximate inverse-probability tilting.
 
-    IPT minimises the empirical Kullback–Leibler divergence between the
-    treated and reweighted control distributions, yielding a first-order
-    efficient moment-condition estimator (Graham et al. 2012).
+    With ``balance_penalty=0``, IPT minimises the empirical tilting loss and
+    exactly solves the sample balance equations (Graham et al. 2012).  With a
+    positive penalty, the coefficients on covariates are ridge-regularized,
+    while the intercept and pure calendar indicators remain unpenalized.
+    Consequently, calendar margins remain exactly balanced and covariate
+    balance is approximate.  The ridge metric is scale invariant: coefficient
+    penalties are multiplied by the corresponding sample variance of each
+    retained covariate column.
 
     Returns
     -------
@@ -595,6 +669,12 @@ def _fit_ps_ipt(
             method="ipt",
             success=True,
             balance_error=0.0,
+            penalized_score_error=0.0,
+            balance_penalty=float(balance_penalty),
+            penalty_diagonal=np.zeros(1, dtype=float),
+            raw_balance_moments=np.zeros(1, dtype=float),
+            unpenalized_balance_error=0.0,
+            penalized_balance_error=0.0,
             column_names=("Intercept",),
             dropped_columns=(),
         )
@@ -604,6 +684,24 @@ def _fit_ps_ipt(
     d = np.asarray(y_mat).reshape(-1).astype(float)
     X_full = np.asarray(X_df, dtype=float)
     X, retained, dropped, _ = _full_rank_columns(X_full, X_df.columns)
+
+    penalty = float(balance_penalty)
+    if not np.isfinite(penalty) or penalty < 0.0:
+        raise ValueError("balance_penalty must be a finite non-negative number.")
+    # Preserve exact balance for the intercept and pure calendar indicators.
+    # Interactions containing ':' remain penalized because they encode slopes,
+    # not calendar margins.  Penalizing the original coefficient by Var(X_j)
+    # is equivalent to ridge-penalizing the coefficient of a standardized
+    # covariate, making the tuning parameter invariant to units of measurement.
+    time_prefix = f"C({time})["
+    penalty_diagonal = np.zeros(X.shape[1], dtype=float)
+    for j, name in enumerate(retained):
+        is_calendar_margin = name == "Intercept" or (
+            name.startswith(time_prefix) and ":" not in name
+        )
+        if not is_calendar_margin:
+            scale = float(np.std(X[:, j], ddof=0))
+            penalty_diagonal[j] = scale * scale if scale > 0.0 else 1.0
 
     # Warm-start from logistic regression; fall back to intercept-only on failure
     pbar = np.clip(np.mean(d), ps_clip[0] if ps_clip else 1e-6, ps_clip[1] if ps_clip else 1-1e-6)
@@ -622,7 +720,9 @@ def _fit_ps_ipt(
             ee = _safe_exp(eta)
         except IPTConvergenceError:
             return np.inf
-        return -float(np.mean(d * eta - (1.0 - d) * ee))
+        tilting_loss = -float(np.mean(d * eta - (1.0 - d) * ee))
+        ridge = 0.5 * penalty * float(np.dot(penalty_diagonal * gamma, gamma))
+        return tilting_loss + ridge
 
     def grad(gamma: np.ndarray) -> np.ndarray:
         eta = np.asarray(X @ gamma, dtype=float)
@@ -631,7 +731,7 @@ def _fit_ps_ipt(
         except IPTConvergenceError:
             return np.full(X.shape[1], np.nan)
         score = X * (d - (1.0 - d) * ee)[:, None]
-        return -np.mean(score, axis=0)
+        return -np.mean(score, axis=0) + penalty * penalty_diagonal * gamma
 
     opt = optimize.minimize(
         obj, x0=x0, jac=grad, method="BFGS",
@@ -648,14 +748,17 @@ def _fit_ps_ipt(
         )
 
     gamma_hat = np.asarray(opt.x, dtype=float)
-    balance_error = float(np.max(np.abs(grad(gamma_hat))))
-    if not np.isfinite(balance_error) or balance_error > 1e-9:
+    penalized_score_error = float(np.max(np.abs(grad(gamma_hat))))
+    if not np.isfinite(penalized_score_error) or penalized_score_error > 1e-9:
         def score(gamma: np.ndarray) -> np.ndarray:
             return -grad(gamma)
 
         def jac(gamma: np.ndarray) -> np.ndarray:
             ee = _safe_exp(X @ gamma)
-            return -(X.T @ (((1.0 - d) * ee)[:, None] * X)) / len(d)
+            likelihood_jacobian = -(
+                X.T @ (((1.0 - d) * ee)[:, None] * X)
+            ) / len(d)
+            return likelihood_jacobian - penalty * np.diag(penalty_diagonal)
 
         root = optimize.least_squares(
             score,
@@ -668,13 +771,32 @@ def _fit_ps_ipt(
         )
         if np.all(np.isfinite(root.x)):
             gamma_hat = np.asarray(root.x, dtype=float)
-            balance_error = float(np.max(np.abs(grad(gamma_hat))))
+            penalized_score_error = float(np.max(np.abs(grad(gamma_hat))))
             opt = root
-    if not np.isfinite(balance_error) or balance_error > 1e-9:
+    if not np.isfinite(penalized_score_error) or penalized_score_error > 1e-9:
+        if penalty == 0.0:
+            raise IPTConvergenceError(
+                "Local IPT propensity estimation did not satisfy the balancing "
+                "moments "
+                f"(maximum absolute residual={penalized_score_error:.3e})."
+            )
         raise IPTConvergenceError(
-            "Local IPT propensity estimation did not satisfy the balancing "
-            f"moments (maximum absolute residual={balance_error:.3e})."
+            "Local regularized IPT estimation did not satisfy its penalized "
+            "score equations "
+            f"(maximum absolute residual={penalized_score_error:.3e})."
         )
+    raw_moments = np.mean(
+        X * (d - (1.0 - d) * _safe_exp(X @ gamma_hat))[:, None], axis=0
+    )
+    balance_error = float(np.max(np.abs(raw_moments)))
+    unpenalized = penalty_diagonal == 0.0
+    penalized = ~unpenalized
+    unpenalized_balance_error = float(
+        np.max(np.abs(raw_moments[unpenalized])) if np.any(unpenalized) else 0.0
+    )
+    penalized_balance_error = float(
+        np.max(np.abs(raw_moments[penalized])) if np.any(penalized) else 0.0
+    )
     # For IPT the natural weight is exp(gamma'X); we expose expit for
     # overlap diagnostics only. When ps_clip is None (default), return
     # exp(xg) directly as the effective "propensity odds" so that the
@@ -686,10 +808,16 @@ def _fit_ps_ipt(
         exog=X,
         design_info=X_df.design_info,
         formula=formula,
-        method="ipt",
+        method="approximate_ipt" if penalty > 0.0 else "ipt",
         success=True,
         optimizer_result=opt,
         balance_error=balance_error,
+        penalized_score_error=penalized_score_error,
+        balance_penalty=penalty,
+        penalty_diagonal=penalty_diagonal,
+        raw_balance_moments=raw_moments,
+        unpenalized_balance_error=unpenalized_balance_error,
+        penalized_balance_error=penalized_balance_error,
         column_names=retained,
         dropped_columns=dropped,
     )
@@ -871,6 +999,7 @@ def _compute_ipw(
     ps_with_time_fe: bool,
     ps_time_varying_slopes: bool,
     compute_influence: bool,
+    balance_penalty: float = 0.0,
 ) -> dict:
     """IPW ATT-h estimator.
 
@@ -896,7 +1025,7 @@ def _compute_ipw(
     d = np.asarray(local_sample["D_local"], dtype=float)
     cluster_ids = local_sample[unit].to_numpy()
 
-    if ps_method == "improved":
+    if ps_method in {"improved", "approximate"}:
         fit_ps, e_hat = _fit_ps_ipt(
             local_sample,
             time,
@@ -904,6 +1033,7 @@ def _compute_ipw(
             ps_clip,
             add_time_fe=ps_with_time_fe,
             time_varying_slopes=ps_time_varying_slopes,
+            balance_penalty=(balance_penalty if ps_method == "approximate" else 0.0),
         )
         X = np.asarray(fit_ps.exog, dtype=float)
         gamma_hat = np.asarray(fit_ps.params, dtype=float)
@@ -935,11 +1065,13 @@ def _compute_ipw(
     mu0_hat = float(np.dot(lam, y[d == 0]) / lam_sum)
     tau_hat = mu1_hat - mu0_hat
     diagnostics = {
-        "ipt_balance_error": (
-            float(fit_ps.balance_error) if ps_method == "improved" else np.nan
-        ),
         "ps_retained_columns": tuple(fit_ps.column_names),
         "ps_dropped_columns": tuple(fit_ps.dropped_columns),
+        **(
+            _tilting_diagnostics(fit_ps, d, odds)
+            if ps_method in {"improved", "approximate"}
+            else {"ipt_balance_error": np.nan}
+        ),
         **_overlap_diagnostics(d, e_hat, odds),
     }
     n_params = int(len(gamma_hat) + 2)
@@ -968,6 +1100,12 @@ def _compute_ipw(
             ipt_odds_score = _safe_exp(xg)
             odds_theta = ipt_odds_score
             m_gamma = X * (d - (1.0 - d) * ipt_odds_score)[:, None]
+            if ps_method == "approximate":
+                m_gamma = m_gamma - (
+                    balance_penalty
+                    * np.asarray(fit_ps.penalty_diagonal, dtype=float)
+                    * gamma
+                )[None, :]
             m_mu1 = (d * (y - mu1))[:, None]
             m_mu0 = ((1.0 - d) * odds_theta * (y - mu0))[:, None]
         else:
@@ -1136,13 +1274,19 @@ def _compute_dr_improved(
     ps_time_varying_slopes: bool,
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
+    balance_penalty: float = 0.0,
 ) -> dict:
-    """Improved DR ATT-h estimator in the Sant'Anna--Zhao style.
+    """Exact or approximate-tilting augmented ATT-h estimator.
 
     The improved specification uses inverse probability tilting (IPT) for the
     local propensity score and IPT-weighted least squares for the clean-control
     untreated-outcome regression. This is the only improved DR specification
-    exposed by the package.
+    exposed by the package.  A positive ``balance_penalty`` replaces exact
+    covariate balance with scale-invariant ridge-regularized approximate
+    balance; intercept and calendar margins remain exact.  The resulting
+    estimator is outcome-regression robust for fixed positive regularization,
+    but the classical propensity-score robustness of DR-IPT additionally
+    requires a vanishing-penalty sequence and regularity conditions.
     """
     if ps_with_time_fe:
         # A saturated time fixed effect is not finitely identified in a
@@ -1168,20 +1312,34 @@ def _compute_dr_improved(
         ps_clip,
         add_time_fe=ps_with_time_fe,
         time_varying_slopes=ps_time_varying_slopes,
+        balance_penalty=balance_penalty,
     )
     X = np.asarray(fit_ps.exog, dtype=float)
     gamma_hat = np.asarray(fit_ps.params, dtype=float)
     odds = _safe_exp(X @ gamma_hat)
 
-    # Second nuisance: IPT-weighted outcome regression on clean controls.
-    fit_or, m0_hat = _fit_or_wls_controls(
-        local_sample,
-        time,
-        or_controls,
-        weights=odds,
-        add_time_fe=True,
-        time_varying_slopes=or_time_varying_slopes,
-    )
+    # Second nuisance. Exact DR-IPT keeps the Sant'Anna--Zhao IPT-weighted
+    # regression. The approximate-balancing augmentation uses the ordinary
+    # clean-control regression: reusing potentially extreme approximate
+    # weights in both nuisance fits can magnify weak-overlap instability and
+    # is not needed for the outcome-regression route to consistency.
+    if balance_penalty > 0.0:
+        fit_or, m0_hat = _fit_or_ols_controls(
+            local_sample,
+            time,
+            or_controls,
+            add_time_fe=True,
+            time_varying_slopes=or_time_varying_slopes,
+        )
+    else:
+        fit_or, m0_hat = _fit_or_wls_controls(
+            local_sample,
+            time,
+            or_controls,
+            weights=odds,
+            add_time_fe=True,
+            time_varying_slopes=or_time_varying_slopes,
+        )
 
     resid = y - m0_hat
     mu1_hat = float(np.mean(resid[d == 1]))
@@ -1250,7 +1408,8 @@ def _compute_dr_improved(
         nested_basis_balance_error = np.nan
         identity_tolerance = np.nan
     if (
-        nested_or_basis
+        balance_penalty == 0.0
+        and nested_or_basis
         and (
             not np.isfinite(identity_tolerance)
             or nested_difference > identity_tolerance
@@ -1264,7 +1423,7 @@ def _compute_dr_improved(
             f"tolerance={identity_tolerance:.3e})."
         )
     diagnostics = {
-        "ipt_balance_error": float(fit_ps.balance_error),
+        **_tilting_diagnostics(fit_ps, d, odds),
         "ipt_dript_nested_basis": bool(nested_or_basis),
         "ipt_dript_nested_difference": float(nested_difference),
         "ipt_nested_or_balance_error": float(nested_basis_balance_error),
@@ -1295,13 +1454,21 @@ def _compute_dr_improved(
         xg = _clip_linear_index(X @ gamma)
         resid_theta = y - z_all @ beta
 
-        # IPT weighted least-squares score on clean controls.
+        # Outcome-regression score on clean controls. Exact DR-IPT uses the
+        # tilting weights; approximate augmentation deliberately does not.
         ipt_odds_score = _safe_exp(xg)
         odds_theta = ipt_odds_score
-        m_beta = (((1.0 - d) * odds_theta)[:, None]) * z_all * resid_theta[:, None]
+        or_weight = odds_theta if balance_penalty == 0.0 else np.ones_like(d)
+        m_beta = (((1.0 - d) * or_weight)[:, None]) * z_all * resid_theta[:, None]
 
         # IPT propensity-score moment.
         m_gamma = X * (d - (1.0 - d) * ipt_odds_score)[:, None]
+        if balance_penalty > 0.0:
+            m_gamma = m_gamma - (
+                balance_penalty
+                * np.asarray(fit_ps.penalty_diagonal, dtype=float)
+                * gamma
+            )[None, :]
         m_mu1 = (d * (resid_theta - mu1))[:, None]
         m_mu0 = ((1.0 - d) * odds_theta * (resid_theta - mu0))[:, None]
         return np.column_stack([m_beta, m_gamma, m_mu1, m_mu0])
@@ -1330,6 +1497,245 @@ def _compute_dr_improved(
     }
 
 
+def _crossfit_design(
+    training_sample: pd.DataFrame,
+    evaluation_sample: pd.DataFrame,
+    *,
+    response: str,
+    time: str,
+    controls: List[str],
+    reference_mask: Optional[np.ndarray] = None,
+    time_varying_slopes: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[str, ...], Tuple[str, ...]]:
+    """Build one fold's nuisance design using training data only."""
+    formula = _build_formula(
+        response,
+        time,
+        controls,
+        add_time_fe=True,
+        time_varying_slopes=time_varying_slopes,
+    )
+    y_train_frame, X_train_frame = patsy.dmatrices(
+        formula, training_sample, return_type="dataframe"
+    )
+    X_train_full = np.asarray(X_train_frame, dtype=float)
+    reference = (
+        X_train_full
+        if reference_mask is None
+        else X_train_full[np.asarray(reference_mask, dtype=bool)]
+    )
+    X_train, retained, dropped, indices = _full_rank_columns(
+        X_train_full,
+        X_train_frame.columns,
+        reference_matrix=reference,
+    )
+    try:
+        X_evaluation_full = np.asarray(
+            patsy.build_design_matrices(
+                [X_train_frame.design_info],
+                evaluation_sample,
+                return_type="dataframe",
+            )[0],
+            dtype=float,
+        )
+    except Exception as exc:
+        raise NuisanceConvergenceError(
+            "A held-out fold contains a nuisance-design level absent from "
+            "its training complement. Reduce the number of folds or use a "
+            "learner/preprocessing specification with valid out-of-fold "
+            "support."
+        ) from exc
+    return (
+        np.asarray(y_train_frame, dtype=float).reshape(-1),
+        X_train,
+        X_evaluation_full[:, indices],
+        retained,
+        dropped,
+    )
+
+
+def _compute_dr_crossfit(
+    local_sample: pd.DataFrame,
+    unit: str,
+    time: str,
+    ps_controls: List[str],
+    or_controls: List[str],
+    *,
+    fold_column: str,
+    n_folds: int,
+    ps_learner,
+    or_learner,
+    pscore_trim: Optional[float],
+    compute_influence: bool,
+    or_time_varying_slopes: bool = False,
+) -> dict:
+    """Cross-fitted Chang score on one pooled local-horizon stack.
+
+    Each held-out prediction is produced by a learner fitted on other
+    physical units (or other declared inference clusters).  The score is
+    normalized by the number of eligible event rows, while covariance first
+    sums all dependent local-row contributions within ``unit``.
+    """
+    if fold_column not in local_sample:
+        raise RuntimeError("The common cross-fit allocation is missing.")
+    sample = local_sample.reset_index(drop=True).copy()
+    y = sample["outcome_local"].to_numpy(dtype=float)
+    d = sample["D_local"].to_numpy(dtype=float)
+    folds = sample[fold_column].to_numpy(dtype=int)
+    n = len(sample)
+    if n == 0 or not np.any(d == 1.0) or not np.any(d == 0.0):
+        raise NuisanceConvergenceError(
+            "DR cross-fitting requires event and clean-control rows."
+        )
+
+    p_oof = np.full(n, np.nan, dtype=float)
+    m_oof = np.full(n, np.nan, dtype=float)
+    ps_losses: list[float] = []
+    or_losses: list[float] = []
+    fold_counts: list[dict] = []
+    ps_retained: dict[int, Tuple[str, ...]] = {}
+    ps_dropped: dict[int, Tuple[str, ...]] = {}
+    or_retained: dict[int, Tuple[str, ...]] = {}
+    or_dropped: dict[int, Tuple[str, ...]] = {}
+
+    for fold in range(int(n_folds)):
+        evaluation = folds == fold
+        if not np.any(evaluation):
+            continue
+        training = ~evaluation
+        train = sample.loc[training].copy()
+        held_out = sample.loc[evaluation].copy()
+        d_train = train["D_local"].to_numpy(dtype=float)
+        if train.empty or not np.any(d_train == 1.0) or not np.any(d_train == 0.0):
+            raise NuisanceConvergenceError(
+                f"Cross-fit fold {fold} has a degenerate training complement: "
+                "both event and clean-control rows are required. Reduce "
+                "cross_fit_folds or reconsider the support specification."
+            )
+
+        _, X_ps_train, X_ps_eval, retained, dropped = _crossfit_design(
+            train,
+            held_out,
+            response="D_local",
+            time=time,
+            controls=ps_controls,
+        )
+        ps_retained[fold], ps_dropped[fold] = retained, dropped
+        ps_model = fresh_learner(ps_learner, role="propensity", fold=fold)
+        try:
+            ps_model.fit(X_ps_train, d_train)
+            p_fold = classifier_probability(ps_model, X_ps_eval, fold=fold)
+        except (TypeError, NuisanceConvergenceError):
+            raise
+        except Exception as exc:
+            raise NuisanceConvergenceError(
+                f"The propensity learner failed in cross-fit fold {fold} "
+                f"({type(exc).__name__})."
+            ) from exc
+
+        control_train = d_train == 0.0
+        y_or_train, X_or_train_all, X_or_eval, retained, dropped = _crossfit_design(
+            train,
+            held_out,
+            response="outcome_local",
+            time=time,
+            controls=or_controls,
+            reference_mask=control_train,
+            time_varying_slopes=or_time_varying_slopes,
+        )
+        or_retained[fold], or_dropped[fold] = retained, dropped
+        or_model = fresh_learner(or_learner, role="outcome", fold=fold)
+        try:
+            or_model.fit(
+                X_or_train_all[control_train], y_or_train[control_train]
+            )
+            m_fold = regression_prediction(or_model, X_or_eval, fold=fold)
+        except (TypeError, NuisanceConvergenceError):
+            raise
+        except Exception as exc:
+            raise NuisanceConvergenceError(
+                f"The outcome learner failed in cross-fit fold {fold} "
+                f"({type(exc).__name__})."
+            ) from exc
+
+        p_oof[evaluation] = p_fold
+        m_oof[evaluation] = m_fold
+        d_eval = d[evaluation]
+        y_eval = y[evaluation]
+        eps = np.finfo(float).eps
+        p_loss = np.clip(p_fold, eps, 1.0 - eps)
+        ps_losses.append(float(np.mean(
+            -(d_eval * np.log(p_loss) + (1.0 - d_eval) * np.log(1.0 - p_loss))
+        )))
+        control_eval = d_eval == 0.0
+        or_losses.append(
+            float(np.mean((y_eval[control_eval] - m_fold[control_eval]) ** 2))
+            if np.any(control_eval) else np.nan
+        )
+        fold_counts.append({
+            "fold": int(fold),
+            "n_training_rows": int(training.sum()),
+            "n_training_event_rows": int((d_train == 1.0).sum()),
+            "n_training_control_rows": int((d_train == 0.0).sum()),
+            "n_evaluation_rows": int(evaluation.sum()),
+        })
+
+    if not np.all(np.isfinite(p_oof)) or not np.all(np.isfinite(m_oof)):
+        raise NuisanceConvergenceError(
+            "Cross-fitting did not produce a finite out-of-fold prediction "
+            "for every supported local row."
+        )
+    raw_p = p_oof.copy()
+    if pscore_trim is not None:
+        p_oof = np.clip(p_oof, pscore_trim, 1.0 - pscore_trim)
+    n_clipped = int(np.sum(raw_p != p_oof))
+    if np.any(p_oof < 0.0) or np.any(p_oof >= 1.0):
+        raise NuisanceConvergenceError(
+            "Out-of-fold propensity predictions must satisfy 0 <= p < 1. "
+            "Specify an explicit pscore_trim sensitivity value when the "
+            "chosen classifier reaches a probability boundary."
+        )
+
+    event_count = float(d.sum())
+    odds = p_oof / (1.0 - p_oof)
+    score_numerator = (d - (1.0 - d) * odds) * (y - m_oof)
+    estimate = float(score_numerator.sum() / event_count)
+    row_influence = (score_numerator - d * estimate) / event_count
+    psi = pd.Series(row_influence).groupby(sample[unit], sort=False).sum()
+    diagnostics = {
+        "cross_fit_folds": int(n_folds),
+        "cross_fit_active_folds": int(len(fold_counts)),
+        "cross_fit_fold_counts": tuple(fold_counts),
+        "ps_oof_log_loss": float(np.mean(ps_losses)),
+        "or_oof_control_mse": float(np.nanmean(or_losses)),
+        "pscore_trim": pscore_trim,
+        "pscore_n_clipped": n_clipped,
+        "propensity_min_raw": float(np.min(raw_p)),
+        "propensity_max_raw": float(np.max(raw_p)),
+        "propensity_min": float(np.min(p_oof)),
+        "propensity_max": float(np.max(p_oof)),
+        "ps_retained_columns_by_fold": ps_retained,
+        "ps_dropped_columns_by_fold": ps_dropped,
+        "ps_dropped_columns": tuple(sorted(set().union(*ps_dropped.values()))),
+        "or_retained_columns_by_fold": or_retained,
+        "or_dropped_columns_by_fold": or_dropped,
+        "or_dropped_columns": tuple(sorted(set().union(*or_dropped.values()))),
+        "cross_fit_score": "chang_panel_case_1",
+        "cross_fit_normalization": "eligible_event_rows",
+    }
+    result = {
+        "estimate": estimate,
+        "se": se_from_influence(psi.to_numpy()) if compute_influence else np.nan,
+        "n_moment_parameters": 1,
+        "n_inference_rows": int(n),
+        "n_inference_clusters": int(sample[unit].nunique()),
+        **diagnostics,
+    }
+    if compute_influence:
+        result["psi_by_cluster"] = psi.astype(float)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Main estimator class
 # ---------------------------------------------------------------------------
@@ -1338,7 +1744,11 @@ class DRLPDID:
     """Estimate a formally defined DR-LP-DiD event-study path.
 
     ``estimation_method`` selects ``'ra'``, ``'ipw'``, ``'ipt'``,
-    ``'dr-ipw'``, or ``'dr-ipt'`` on one common horizon-specific stack.
+    ``'dr-ipw'``, ``'dr-ipt'``, ``'ab-ipt'``, ``'dr-ab-ipt'``, or
+    ``'dr-crossfit'`` on one common horizon-specific stack.  Approximate
+    balance requires either an explicit positive ``balance_penalty`` or a
+    certified deterministic ``balance_penalty_rate``; cross-fitting requires
+    explicit propensity and outcome learner templates.
     ``pre_window`` and ``post_window`` follow the public ``diff-diff`` LP-DiD
     convention and default to 2 and 0. Passing both as ``None`` evaluates the
     largest data-supported event-time grid. ``horizons=(min_h, max_h)``
@@ -1349,6 +1759,9 @@ class DRLPDID:
     ``inference='cluster'`` reports the stacked M-estimation cluster sandwich;
     ``'multiplier'`` additionally reports simultaneous sup-t bands; and
     ``'cluster_bootstrap'`` fully re-estimates paired cluster samples.
+    ``horizon_failure_policy='error'`` fails closed; the explicit
+    ``'continue'`` option records a failed horizon as NaN and attempts later
+    horizons without redefining scalar summaries over an incomplete window.
     """
 
     def __init__(
@@ -1375,6 +1788,14 @@ class DRLPDID:
         left_censoring: str = "keep_as_control_after_L",
         or_training_support: str = "method_default",
         unsupported_event_policy: str = "drop",
+        horizon_failure_policy: str = "error",
+        balance_penalty: Optional[float] = None,
+        balance_penalty_rate: Optional[Tuple[float, float]] = None,
+        cross_fit_folds: int = 5,
+        cross_fit_seed: Optional[int] = None,
+        ps_learner=None,
+        or_learner=None,
+        pscore_trim: Optional[float] = None,
         pre_aggregation=None,
         post_aggregation=None,
         # Explicit legacy spellings retained for reproducibility of notebooks
@@ -1395,17 +1816,132 @@ class DRLPDID:
             "ra": ("ra", None),
             "ipw": ("ipw", "generic"),
             "ipt": ("ipw", "improved"),
+            "ab-ipt": ("ipw", "approximate"),
             "dr-ipw": ("dr", "generic"),
             "dr-ipt": ("dr", "improved"),
+            "dr-ab-ipt": ("dr", "approximate"),
+            "dr-crossfit": ("crossfit", "crossfit"),
         }
         em = str(estimation_method).lower().replace("_", "-").replace(" ", "")
         if em not in methods:
             raise ValueError(
                 "estimation_method must be one of "
-                "{'ra','ipw','ipt','dr-ipw','dr-ipt'}."
+                "{'ra','ipw','ipt','ab-ipt','dr-ipw','dr-ipt',"
+                "'dr-ab-ipt','dr-crossfit'}."
             )
         self.estimation_method = em
         self._family, self._ps_method = methods[em]
+        approximate_method = self._ps_method == "approximate"
+        if approximate_method:
+            if balance_penalty is None and balance_penalty_rate is None:
+                raise ValueError(
+                    "estimation_method='ab-ipt' or 'dr-ab-ipt' requires an "
+                    "explicit positive balance_penalty or the deterministic "
+                    "schedule balance_penalty_rate=(constant, exponent)."
+                )
+            if balance_penalty is not None and balance_penalty_rate is not None:
+                raise ValueError(
+                    "Specify exactly one of balance_penalty and "
+                    "balance_penalty_rate for approximate-balancing methods."
+                )
+            if balance_penalty is not None:
+                self.balance_penalty = float(balance_penalty)
+                if (
+                    not np.isfinite(self.balance_penalty)
+                    or self.balance_penalty <= 0.0
+                ):
+                    raise ValueError(
+                        "balance_penalty must be a finite positive number for "
+                        "approximate-balancing methods."
+                    )
+                self.balance_penalty_rate = None
+                warnings.warn(
+                    f"{em} uses a fixed balance penalty. Its inference is "
+                    "conditional on that penalty and the usual propensity-"
+                    "score route to double robustness is not claimed; use "
+                    "balance_penalty_rate=(c, a) with a>0.5 for the certified "
+                    "vanishing-penalty sequence.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                if (
+                    not isinstance(balance_penalty_rate, (tuple, list))
+                    or len(balance_penalty_rate) != 2
+                ):
+                    raise ValueError(
+                        "balance_penalty_rate must be a length-2 tuple "
+                        "(constant, exponent)."
+                    )
+                constant = float(balance_penalty_rate[0])
+                exponent = float(balance_penalty_rate[1])
+                if not np.isfinite(constant) or constant <= 0.0:
+                    raise ValueError(
+                        "The balance_penalty_rate constant must be finite and "
+                        "strictly positive."
+                    )
+                if not np.isfinite(exponent) or exponent <= 0.5:
+                    raise ValueError(
+                        "The balance_penalty_rate exponent must be finite and "
+                        "strictly greater than 0.5 for root-cluster inference."
+                    )
+                self.balance_penalty = 0.0
+                self.balance_penalty_rate = (constant, exponent)
+        else:
+            if balance_penalty is not None or balance_penalty_rate is not None:
+                raise ValueError(
+                    "balance_penalty and balance_penalty_rate are only defined "
+                    "for estimation_method='ab-ipt' or 'dr-ab-ipt'."
+                )
+            self.balance_penalty = 0.0
+            self.balance_penalty_rate = None
+        crossfit_method = self._family == "crossfit"
+        if crossfit_method:
+            if ps_learner is None or or_learner is None:
+                raise ValueError(
+                    "estimation_method='dr-crossfit' requires explicit "
+                    "ps_learner and or_learner templates."
+                )
+            if isinstance(cross_fit_folds, bool) or int(cross_fit_folds) != cross_fit_folds:
+                raise ValueError("cross_fit_folds must be an integer of at least 2.")
+            self.cross_fit_folds = int(cross_fit_folds)
+            if self.cross_fit_folds < 2:
+                raise ValueError("cross_fit_folds must be an integer of at least 2.")
+            if cross_fit_seed is None:
+                raise ValueError(
+                    "estimation_method='dr-crossfit' requires an explicit "
+                    "integer cross_fit_seed for reproducibility."
+                )
+            if isinstance(cross_fit_seed, bool) or int(cross_fit_seed) != cross_fit_seed:
+                raise ValueError("cross_fit_seed must be an integer.")
+            self.cross_fit_seed = int(cross_fit_seed)
+            self.ps_learner = ps_learner
+            self.or_learner = or_learner
+            if pscore_trim is None:
+                self.pscore_trim = None
+            else:
+                self.pscore_trim = float(pscore_trim)
+                if (
+                    not np.isfinite(self.pscore_trim)
+                    or not 0.0 < self.pscore_trim < 0.5
+                ):
+                    raise ValueError("pscore_trim must lie strictly between 0 and 0.5.")
+        else:
+            if ps_learner is not None or or_learner is not None or pscore_trim is not None:
+                raise ValueError(
+                    "ps_learner, or_learner, and pscore_trim are only defined "
+                    "for estimation_method='dr-crossfit'."
+                )
+            if cross_fit_folds != 5 or cross_fit_seed is not None:
+                raise ValueError(
+                    "cross_fit_folds and cross_fit_seed are only defined for "
+                    "estimation_method='dr-crossfit'."
+                )
+            self.cross_fit_folds = 5
+            self.cross_fit_seed = None
+            self.ps_learner = None
+            self.or_learner = None
+            self.pscore_trim = None
         requested_or_support = str(or_training_support).lower()
         if requested_or_support not in {
             "method_default", "event_dates", "all_clean_controls"
@@ -1434,6 +1970,11 @@ class DRLPDID:
         if self.unsupported_event_policy not in {"drop", "error"}:
             raise ValueError(
                 "unsupported_event_policy must be 'drop' or 'error'."
+            )
+        self.horizon_failure_policy = str(horizon_failure_policy).lower()
+        if self.horizon_failure_policy not in {"error", "continue"}:
+            raise ValueError(
+                "horizon_failure_policy must be 'error' or 'continue'."
             )
         self.dr_method = self._ps_method
         if rank_deficient_action not in {"warn", "error", "silent"}:
@@ -1647,7 +2188,7 @@ class DRLPDID:
             )
         if self.inference == "cluster_bootstrap":
             warnings.warn(
-                "cluster_bootstrap is experimental in pydrlpdid 0.8.1. "
+                "cluster_bootstrap is experimental in pydrlpdid 0.9.0. "
                 "Use at least 999 replications for reported results and "
                 "inspect bootstrap success diagnostics.",
                 UserWarning,
@@ -1789,6 +2330,25 @@ class DRLPDID:
         or_training_sample: Optional[pd.DataFrame] = None,
     ) -> dict:
         """Dispatch to the appropriate semiparametric estimator."""
+        balance_penalty = 0.0
+        balance_penalty_clusters = None
+        balance_penalty_mode = None
+        if self._ps_method == "approximate":
+            balance_penalty_clusters = int(local_sample[unit].nunique())
+            if balance_penalty_clusters < 1:
+                raise InferenceError(
+                    "Approximate balance requires at least one independent "
+                    "inference cluster."
+                )
+            if self.balance_penalty_rate is None:
+                balance_penalty = float(self.balance_penalty)
+                balance_penalty_mode = "fixed_by_user"
+            else:
+                constant, exponent = self.balance_penalty_rate
+                balance_penalty = float(
+                    constant * balance_penalty_clusters ** (-exponent)
+                )
+                balance_penalty_mode = "deterministic_cluster_rate"
         if self._family == "ra":
             result = _compute_ra(
                 local_sample, unit, time, or_controls, compute_influence,
@@ -1806,6 +2366,22 @@ class DRLPDID:
                 self.ps_with_time_fe,
                 self.ps_time_varying_slopes,
                 compute_influence,
+                balance_penalty=balance_penalty,
+            )
+        elif self._family == "crossfit":
+            result = _compute_dr_crossfit(
+                local_sample,
+                unit,
+                time,
+                ps_controls,
+                or_controls,
+                fold_column="_dr_crossfit_fold",
+                n_folds=self.cross_fit_folds,
+                ps_learner=self.ps_learner,
+                or_learner=self.or_learner,
+                pscore_trim=self.pscore_trim,
+                compute_influence=compute_influence,
+                or_time_varying_slopes=self.or_time_varying_slopes,
             )
         elif self._ps_method == "generic":
             result = _compute_dr_generic(
@@ -1832,7 +2408,13 @@ class DRLPDID:
                 self.ps_time_varying_slopes,
                 compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
+                balance_penalty=balance_penalty,
             )
+
+        if self._ps_method == "approximate":
+            result["balance_penalty_mode"] = balance_penalty_mode
+            result["balance_penalty_clusters"] = balance_penalty_clusters
+            result["balance_penalty_rate"] = self.balance_penalty_rate
 
         factor = 1.0
         if (
@@ -1926,6 +2508,22 @@ class DRLPDID:
             history_policy=self.history_policy,
         )
         inference_cluster = self.cluster or unit
+        cross_fit_assignment = None
+        cross_fit_fold_counts = None
+        if self._family == "crossfit":
+            fold_map, cross_fit_assignment = assign_member_folds(
+                df[inference_cluster].tolist(),
+                self.cross_fit_folds,
+                self.cross_fit_seed,
+            )
+            df["_dr_crossfit_fold"] = df[inference_cluster].map(fold_map)
+            if df["_dr_crossfit_fold"].isna().any():
+                raise RuntimeError("Cross-fit fold assignment failed for a cluster.")
+            df["_dr_crossfit_fold"] = df["_dr_crossfit_fold"].astype(int)
+            cross_fit_fold_counts = tuple(
+                int((fold_map == fold).sum())
+                for fold in range(self.cross_fit_folds)
+            )
         data_max_pre, data_max_post = infer_windows(
             df, time, self.base_period, None, None
         )
@@ -1958,6 +2556,7 @@ class DRLPDID:
         clusters_by_h: Dict[int, pd.Index] = {}
         rows: list[dict] = []
         unsupported_horizons: dict[int, str] = {}
+        failed_horizons: dict[int, dict[str, str]] = {}
         nuisance_diagnostics: dict[int, dict] = {}
         support_diagnostics_by_h: dict[int, dict] = {}
         control_unit_ids: set = set()
@@ -2019,7 +2618,9 @@ class DRLPDID:
                 or (local["D_local"] == 0).sum() == 0
             ):
                 unsupported_horizons[int(h)] = "no_supported_reference_date"
-                rows.append(_nan_row(h))
+                row = _nan_row(h)
+                row["horizon_status"] = "unsupported"
+                rows.append(row)
                 psi_by_h[int(h)] = pd.Series(0.0, index=cluster_universe)
                 clusters_by_h[int(h)] = pd.Index([])
                 continue
@@ -2051,16 +2652,41 @@ class DRLPDID:
                     compute_influence,
                     or_training_sample=or_training,
                 )
-            except IPTConvergenceError as exc:
-                raise IPTConvergenceError(
-                    f"Horizon h={int(h)}: {exc}"
-                ) from exc
-            except NuisanceConvergenceError as exc:
-                raise NuisanceConvergenceError(
-                    f"Horizon h={int(h)}: {exc}"
-                ) from exc
-            except JacobianError as exc:
-                raise JacobianError(f"Horizon h={int(h)}: {exc}") from exc
+            except (NuisanceConvergenceError, JacobianError, InferenceError) as exc:
+                message = str(exc)
+                if self.horizon_failure_policy == "error":
+                    if isinstance(exc, IPTConvergenceError):
+                        raise IPTConvergenceError(
+                            f"Horizon h={int(h)}: {message}"
+                        ) from exc
+                    if isinstance(exc, NuisanceConvergenceError):
+                        raise NuisanceConvergenceError(
+                            f"Horizon h={int(h)}: {message}"
+                        ) from exc
+                    if isinstance(exc, JacobianError):
+                        raise JacobianError(
+                            f"Horizon h={int(h)}: {message}"
+                        ) from exc
+                    raise InferenceError(
+                        f"Horizon h={int(h)}: {message}"
+                    ) from exc
+
+                failure_type = type(exc).__name__
+                failed_horizons[int(h)] = {
+                    "exception_type": failure_type,
+                    "message": message,
+                }
+                row = _nan_row(h)
+                row.update(counts)
+                row.update({
+                    "horizon_status": "failed",
+                    "failure_type": failure_type,
+                    "failure_message": message,
+                })
+                rows.append(row)
+                psi_by_h[int(h)] = pd.Series(0.0, index=cluster_universe)
+                clusters_by_h[int(h)] = pd.Index([])
+                continue
 
             est, se = fit["estimate"], fit["se"]
             nuisance_diagnostics[int(h)] = {
@@ -2071,7 +2697,11 @@ class DRLPDID:
                     or key.startswith("or_")
                     or key.startswith("propensity_")
                     or key.startswith("control_odds_")
+                    or key.startswith("balance_")
+                    or key.startswith("tilting_")
                     or key.startswith("sandwich_")
+                    or key.startswith("cross_fit_")
+                    or key.startswith("pscore_")
                     or key in {
                         "control_weight_ess", "small_sample_factor",
                         "cr1_parameters", "covariance_estimator",
@@ -2092,11 +2722,13 @@ class DRLPDID:
             psi_by_h[int(h)] = local_psi.reindex(
                 cluster_universe, fill_value=0.0
             )
-            rows.append(_make_row(
+            row = _make_row(
                 h, est, se, self.alpha,
                 int(fit.get("n_inference_clusters", len(clusters_by_h[int(h)]))),
                 counts=counts,
-            ))
+            )
+            row["horizon_status"] = "estimated"
+            rows.append(row)
 
         if isinstance(self.base_period, int) and self.base_period == -1:
             rows.append({
@@ -2107,6 +2739,7 @@ class DRLPDID:
                 "n_event_rows": 0, "n_event_units": 0,
                 "n_control_rows": 0, "n_control_units": 0,
                 "n_reference_dates": 0,
+                "horizon_status": "reference",
             })
             if self.design == "switching":
                 rows[-1].update({
@@ -2123,6 +2756,18 @@ class DRLPDID:
             )
             warnings.warn(
                 "Some horizons were not identified and were returned as NaN: " + details,
+                stacklevel=2,
+            )
+        if failed_horizons:
+            details = "; ".join(
+                f"h={h} ({failure['exception_type']}: {failure['message']})"
+                for h, failure in sorted(failed_horizons.items())
+            )
+            warnings.warn(
+                "Some horizons failed during nuisance estimation or inference "
+                "and were returned as NaN because "
+                "horizon_failure_policy='continue': " + details,
+                UserWarning,
                 stacklevel=2,
             )
 
@@ -2362,21 +3007,83 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.8.1",
+            "package_version": "0.9.0",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
-            "estimator_label": (
-                "RA"
-                if self.estimation_method == "ra"
-                else (
-                    "IPW" if self.estimation_method == "ipw"
-                    else (
-                        "IPT" if self.estimation_method == "ipt"
-                        else f"DRLPDID-{self.estimation_method[3:].upper()}"
-                    )
-                )
-            ),
+            "estimator_label": {
+                "ra": "RA",
+                "ipw": "IPW",
+                "ipt": "IPT",
+                "ab-ipt": "AB-IPT",
+                "dr-ipw": "DRLPDID-IPW",
+                "dr-ipt": "DRLPDID-IPT",
+                "dr-ab-ipt": "DRLPDID-AB-IPT",
+                "dr-crossfit": "DRLPDID-CrossFit",
+            }[self.estimation_method],
             "design": self.design,
             "estimation_method": self.estimation_method,
+            "balance_penalty": (
+                self.balance_penalty
+                if (
+                    self._ps_method == "approximate"
+                    and self.balance_penalty_rate is None
+                ) else None
+            ),
+            "balance_penalty_rate": (
+                self.balance_penalty_rate
+                if self._ps_method == "approximate" else None
+            ),
+            "balance_penalty_selection": (
+                (
+                    "fixed_by_user"
+                    if self.balance_penalty_rate is None
+                    else "deterministic_cluster_rate"
+                )
+                if self._ps_method == "approximate"
+                else None
+            ),
+            "approximate_balance_inference": (
+                (
+                    "or_route_conditional_on_fixed_penalty"
+                    if self.balance_penalty_rate is None
+                    else "union_model_root_cluster_under_documented_conditions"
+                )
+                if self._ps_method == "approximate"
+                else None
+            ),
+            "cross_fit_folds": (
+                self.cross_fit_folds if self._family == "crossfit" else None
+            ),
+            "cross_fit_seed": (
+                self.cross_fit_seed if self._family == "crossfit" else None
+            ),
+            "cross_fit_member": (
+                inference_cluster if self._family == "crossfit" else None
+            ),
+            "cross_fit_fold_counts": cross_fit_fold_counts,
+            "cross_fit_fold_assignment": cross_fit_assignment,
+            "ps_learner": (
+                type(self.ps_learner).__name__
+                if self._family == "crossfit" else None
+            ),
+            "ps_learner_parameters": (
+                learner_parameters(self.ps_learner)
+                if self._family == "crossfit" else None
+            ),
+            "or_learner": (
+                type(self.or_learner).__name__
+                if self._family == "crossfit" else None
+            ),
+            "or_learner_parameters": (
+                learner_parameters(self.or_learner)
+                if self._family == "crossfit" else None
+            ),
+            "pscore_trim": (
+                self.pscore_trim if self._family == "crossfit" else None
+            ),
+            "cross_fit_inference_scope": (
+                "root_cluster_if_both_nuisances_satisfy_product_rate"
+                if self._family == "crossfit" else None
+            ),
             "control_group": self.control_group,
             "clean_control_rule": self.clean_control,
             "non_absorbing": self.non_absorbing,
@@ -2410,6 +3117,7 @@ class DRLPDID:
             "target_support": "event_dates_with_clean_controls",
             "or_training_support": self.or_training_support,
             "unsupported_event_policy": self.unsupported_event_policy,
+            "horizon_failure_policy": self.horizon_failure_policy,
             "support_diagnostics": support_diagnostics_by_h,
             "composition": "as_observed",
             "cluster_level": inference_cluster,
@@ -2435,6 +3143,7 @@ class DRLPDID:
             "ps_covariates": ps_base_covariates,
             "or_covariates": or_base_covariates,
             "unsupported_horizons": unsupported_horizons,
+            "failed_horizons": failed_horizons,
             "rank_deficient_action": self.rank_deficient_action,
             "rank_dropped_columns": rank_dropped_columns,
             "nuisance_diagnostics": nuisance_diagnostics,
@@ -2708,8 +3417,13 @@ class DRLPDID:
             original = {
                 "event_index": event_df["horizon"].tolist(),
                 "event_hat": dict(zip(event_df["horizon"], event_df["estimate"])),
-                "scalar_terms": scalars["term"].tolist(),
-                "scalar_hat": dict(zip(scalars["term"], scalars["estimate"])),
+                "scalar_terms": (
+                    scalars["term"].tolist() if "term" in scalars else []
+                ),
+                "scalar_hat": (
+                    dict(zip(scalars["term"], scalars["estimate"]))
+                    if "term" in scalars else {}
+                ),
             }
 
             def _refit(boot_df):
@@ -2745,6 +3459,8 @@ class DRLPDID:
                 ("scalar", "scalar_boot", "term"),
             ):
                 frame = event_df if frame_name == "event" else scalars
+                if frame.empty or key not in frame:
+                    continue
                 merged = frame.merge(
                     boot[boot_name], on=key, how="left", suffixes=("", "_bootstrap")
                 )
@@ -2757,6 +3473,14 @@ class DRLPDID:
                     event_df = merged
                 else:
                     scalars = merged
+            if "horizon" in event_df:
+                reference = event_df["horizon"].eq(self.base_period)
+                for column in (
+                    "se", "t_stat", "p_value", "ci_lower", "ci_upper",
+                    "df", "critical_value",
+                ):
+                    if column in event_df:
+                        event_df.loc[reference, column] = np.nan
             core["metadata"]["cluster_bootstrap"] = {
                 "n_requested": boot["n_requested"],
                 "n_successful": boot["n_successful"],

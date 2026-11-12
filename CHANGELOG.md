@@ -1,6 +1,48 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
+
+- Adds `estimation_method="dr-crossfit"` with explicit
+  scikit-learn-compatible propensity and untreated-outcome learner templates.
+- Freezes one balanced, cluster-cohesive fold allocation and reuses it across
+  all horizons; every local row of a unit or coarser inference cluster remains
+  in the same fold.
+- Implements the cross-fitted Chang panel score, event-row normalization, and
+  cluster-summed influence contributions for pointwise and multiplier
+  inference.
+- Requires any propensity clipping to be declared through `pscore_trim` and
+  records raw/clipped overlap, OOF loss, fold sizes, retained nuisance bases,
+  learner classes, seeds, and the exact fold allocation.
+- Adds an optional `crossfit` dependency group for reference scikit-learn
+  learners while retaining a dependency-light learner protocol.
+- Allows paired cluster bootstrap when no scalar aggregate was requested and
+  preserves the normalized base period as inference-free (`se` and interval
+  fields remain missing).
+
+- Adds `ab-ipt` and `dr-ab-ipt` methods with either an explicit fixed
+  `balance_penalty` or a deterministic
+  `balance_penalty_rate=(constant, exponent)`.
+- Regularizes only covariate slopes, preserves exact intercept and calendar
+  margins, and scales the ridge metric to be invariant to covariate units.
+- Includes the regularized tilting equation in the stacked cluster sandwich
+  and reports imbalance, effective-sample-size, overlap, and optimizer
+  diagnostics. Inference is conditional on the fixed penalty.
+- Documents and proves that fixed-penalty `dr-ab-ipt` is outcome-regression
+  robust but does not inherit the propensity route. The certified cluster-rate
+  schedule uses `lambda_h=c G_h^{-a}`, with `a>1/2`, to recover that route and
+  exact-DR-IPT first-order inference under the stated assumptions.
+- Adds complete conditional theory notes for DR-AB-IPT and DR-CrossFit,
+  including existence, uniqueness, remainder identities, cluster inference,
+  counterexamples, and explicit non-results.
+- Adds `horizon_failure_policy={"error","continue"}` to `DRLPDID`.
+  The default remains fail-closed. The opt-in continuation policy records
+  certified nuisance-estimation and inference failures as explicit NaN event-
+  study rows and continues to later horizons.
+- Records `horizon_status`, `failure_type`, and `failure_message` on the event
+  path and stores structured `failed_horizons` diagnostics in result metadata.
+- Excludes failed horizons from multiplier simultaneous bands. Linear scalar
+  summaries spanning a failed horizon remain unavailable rather than silently
+  changing their horizon set.
 
 ## 0.8.1
 

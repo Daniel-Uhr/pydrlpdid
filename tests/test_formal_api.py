@@ -54,7 +54,7 @@ def switching_panel():
 
 class FormalAPITests(unittest.TestCase):
     def test_version_and_constructor_are_narrow(self):
-        self.assertEqual(__version__, "0.8.1")
+        self.assertEqual(__version__, "0.9.0")
         parameters = set(inspect.signature(DRLPDID).parameters)
         self.assertEqual(
             parameters,
@@ -79,6 +79,14 @@ class FormalAPITests(unittest.TestCase):
                 "left_censoring",
                 "or_training_support",
                 "unsupported_event_policy",
+                "horizon_failure_policy",
+                "balance_penalty",
+                "balance_penalty_rate",
+                "cross_fit_folds",
+                "cross_fit_seed",
+                "ps_learner",
+                "or_learner",
+                "pscore_trim",
                 "small_sample_correction",
                 "inference",
                 "bootstrap_weights",
