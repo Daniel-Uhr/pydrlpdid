@@ -70,7 +70,11 @@ from ._panel_utils import (
     prepare_panel,
     precompute_ccs,
 )
-from ._results import LPDIDResults
+from ._results import (
+    LPDIDResults,
+    build_event_inference_surfaces,
+    build_small_sample_details,
+)
 from ._errors import ExperimentalFeatureError, InferenceError
 from ._aggregation import horizon_aggregate
 
@@ -233,6 +237,7 @@ def _influence_linear(
     controls: List[str], estimand: str,
     pre_rw: Optional[pd.Series] = None,
     small_sample_correction: str = "cr1",
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Stacked GMM influence functions for VW/RW."""
     s = local.copy()
@@ -268,6 +273,7 @@ def _influence_linear(
         lambda th: w[:, None] * X * (y - X @ th)[:, None],
         s[unit].to_numpy(),
         target_grad=lambda th: np.eye(len(th))[idx],
+        unit_ids=s[panel_unit or unit].to_numpy(),
     )
     psi = infl["psi"].reshape(-1)
     _n = int(X.shape[0]); _k = int(X.shape[1]); _G = int(pd.unique(s[unit]).size)
@@ -277,10 +283,18 @@ def _influence_linear(
             (_G / (_G - 1.0)) * ((_n - 1.0) / (_n - _k))
         )
     psi = _cr1 * psi
+    psi_unit = _cr1 * infl["psi_by_unit"].reshape(-1)
     return {
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(psi, index=pd.Index(infl["cluster_labels"])),
+        "psi_by_unit": pd.Series(
+            psi_unit, index=pd.Index(infl["unit_labels"]), dtype=float
+        ),
         "small_sample_factor": float(_cr1),
+        "small_sample_variance_factor": float(_cr1 ** 2),
+        "n_inference_rows": _n,
+        "n_inference_clusters": _G,
+        "cr1_parameters": _k,
         "retained_columns": retained,
         "dropped_columns": [
             str(X_df.columns[j]) for j in range(X_full.shape[1]) if j not in set(keep)
@@ -389,6 +403,7 @@ def _fit_ra(
 def _influence_ra(
     local: pd.DataFrame, unit: str, time: str, controls: List[str],
     small_sample_correction: str = "cr1",
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Stacked GMM influence functions for the RA estimator.
 
@@ -417,6 +432,7 @@ def _influence_ra(
     infl = stacked_influence(
         theta, moments, local[unit].to_numpy(),
         target_grad=lambda th: np.eye(len(th))[-1],
+        unit_ids=local[panel_unit or unit].to_numpy(),
     )
     psi = infl["psi"].reshape(-1)
     n = int(len(local)); k = int(len(theta)); g = int(local[unit].nunique())
@@ -424,11 +440,19 @@ def _influence_ra(
     if small_sample_correction == "cr1" and g > 1 and n > k:
         cr1 = np.sqrt((g / (g - 1.0)) * ((n - 1.0) / (n - k)))
     psi = cr1 * psi
+    psi_unit = cr1 * infl["psi_by_unit"].reshape(-1)
     return {
         "estimate": mu1,
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(psi, index=pd.Index(infl["cluster_labels"])),
+        "psi_by_unit": pd.Series(
+            psi_unit, index=pd.Index(infl["unit_labels"]), dtype=float
+        ),
         "small_sample_factor": float(cr1),
+        "small_sample_variance_factor": float(cr1 ** 2),
+        "n_inference_rows": n,
+        "n_inference_clusters": g,
+        "cr1_parameters": k,
         "retained_columns": comp["retained_columns"],
         "dropped_columns": comp["dropped_columns"],
     }
@@ -445,37 +469,68 @@ def _fit_horizon(
     cluster_universe: pd.Index,
     pre_rw: Optional[pd.Series] = None,
     small_sample_correction: str = "cr1",
-) -> tuple[float, float, pd.Series, tuple[str, ...]]:
+    panel_unit: Optional[str] = None,
+    unit_universe: Optional[pd.Index] = None,
+) -> tuple[float, float, pd.Series, pd.Series, tuple[str, ...], dict]:
     """Estimate ATT-h, SE, cluster influence, and rank diagnostics."""
     zero = pd.Series(0.0, index=cluster_universe)
+    zero_unit = pd.Series(
+        0.0,
+        index=(cluster_universe if unit_universe is None else unit_universe),
+    )
+    diagnostics: dict = {}
     if estimand == "ra":
         if compute_influence:
             infl = _influence_ra(
-                local, unit, time, controls, small_sample_correction
+                local, unit, time, controls, small_sample_correction,
+                panel_unit=panel_unit,
             )
             est = infl["estimate"]
             se = infl["se"]
             psi = infl["psi_by_cluster"].reindex(cluster_universe, fill_value=0.0)
+            psi_unit = infl["psi_by_unit"].reindex(
+                zero_unit.index, fill_value=0.0
+            )
             dropped = tuple(infl["dropped_columns"])
+            diagnostics = {
+                key: infl[key] for key in (
+                    "small_sample_factor", "small_sample_variance_factor",
+                    "n_inference_rows", "n_inference_clusters",
+                    "cr1_parameters",
+                )
+            }
         else:
             fit = _fit_ra(local, unit, time, controls)
             est = fit["estimate"]
             se = np.nan
             psi = zero
+            psi_unit = zero_unit
             dropped = tuple(fit["dropped_columns"])
     else:
         r = _fit_linear(local, unit, time, controls, estimand, pre_rw)
         est, se = r["estimate"], r["se"]
         dropped = tuple(r["dropped_columns"])
         psi = zero
+        psi_unit = zero_unit
         if compute_influence:
             infl = _influence_linear(
                 local, unit, time, controls, estimand, pre_rw,
                 small_sample_correction,
+                panel_unit=panel_unit,
             )
             se = infl["se"]
             psi = infl["psi_by_cluster"].reindex(cluster_universe, fill_value=0.0)
-    return est, se, psi, dropped
+            psi_unit = infl["psi_by_unit"].reindex(
+                zero_unit.index, fill_value=0.0
+            )
+            diagnostics = {
+                key: infl[key] for key in (
+                    "small_sample_factor", "small_sample_variance_factor",
+                    "n_inference_rows", "n_inference_clusters",
+                    "cr1_parameters",
+                )
+            }
+    return est, se, psi, psi_unit, dropped, diagnostics
 
 
 # ---------------------------------------------------------------------------
@@ -677,12 +732,19 @@ def _cluster_bootstrap(
     first_treat: Optional[str], treatment: Optional[str],
     covariates: Optional[List[str]],
     event_df: pd.DataFrame, scalars: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     rng = np.random.default_rng(estimator.seed)
 
     orig = {
         "event_index": event_df["horizon"].tolist(),
         "event_hat": dict(zip(event_df["horizon"].tolist(), event_df["estimate"].tolist())),
+        "event_covariance_horizons": [
+            int(row["horizon"])
+            for _, row in event_df.iterrows()
+            if int(row["horizon"]) != estimator.base_period
+            and np.isfinite(row["estimate"])
+            and np.isfinite(row["se"])
+        ],
         "scalar_terms": scalars["term"].tolist(),
         "scalar_hat": dict(zip(scalars["term"].tolist(), scalars["estimate"].tolist())),
     }
@@ -718,7 +780,7 @@ def _cluster_bootstrap(
             event_df = merged
         else:
             scalars = merged
-    return event_df, scalars
+    return event_df, scalars, boot
 
 
 # ---------------------------------------------------------------------------
@@ -1026,7 +1088,9 @@ class _LPDIDEngine:
             self.n_lagged_outcome_levels,
         )
         cu = pd.Index(df[inference_cluster].dropna().unique())
+        uu = pd.Index(df[unit].dropna().unique())
         psi_by_h: Dict[int, pd.Series] = {}
+        psi_by_unit_h: Dict[int, pd.Series] = {}
         clusters_by_h: Dict[int, pd.Index] = {}
         rows: list[dict] = []
         omitted_overlapping_outcome_controls: dict[int, tuple[str, ...]] = {}
@@ -1128,6 +1192,7 @@ class _LPDIDEngine:
                     empty_support_horizons.append(int(h))
                 rows.append(_nan_row(h))
                 psi_by_h[int(h)] = pd.Series(0.0, index=cu)
+                psi_by_unit_h[int(h)] = pd.Series(0.0, index=uu)
                 clusters_by_h[int(h)] = pd.Index([])
                 continue
 
@@ -1136,6 +1201,7 @@ class _LPDIDEngine:
             if unsupported_times and self.support_policy == "strict":
                 rows.append(_nan_row(h))
                 psi_by_h[int(h)] = pd.Series(0.0, index=cu)
+                psi_by_unit_h[int(h)] = pd.Series(0.0, index=uu)
                 clusters_by_h[int(h)] = pd.Index([])
                 continue
             if unsupported_times:
@@ -1169,21 +1235,26 @@ class _LPDIDEngine:
                     )
                     pre_rw = local[time].map(tmap)
 
-            est, se, psi, dropped = _fit_horizon(
+            est, se, psi, psi_unit, dropped, inference_diagnostics = _fit_horizon(
                 local, inference_cluster, time, controls_h, self.target_estimand,
                 compute_influence, cu, pre_rw=pre_rw,
                 small_sample_correction=self.small_sample_correction,
+                panel_unit=unit,
+                unit_universe=uu,
             )
             if dropped:
                 rank_dropped_columns[f"h={int(h)}"] = dropped
             psi_by_h[int(h)] = psi
+            psi_by_unit_h[int(h)] = psi_unit
             clusters_by_h[int(h)] = pd.Index(
                 local[inference_cluster].dropna().unique()
             )
-            rows.append(_make_row(
+            row = _make_row(
                 h, est, se, self.alpha, len(clusters_by_h[int(h)]), len(local),
                 int(local["D_local"].eq(1).sum()),
-            ))
+            )
+            row.update(inference_diagnostics)
+            rows.append(row)
 
         # Normalized base-period row (estimate = 0 by construction)
         if isinstance(self.base_period, int):
@@ -1196,6 +1267,7 @@ class _LPDIDEngine:
                 "n_clusters": 0, "critical_value": np.nan,
             })
             psi_by_h[int(self.base_period)] = pd.Series(0.0, index=cu)
+            psi_by_unit_h[int(self.base_period)] = pd.Series(0.0, index=uu)
             clusters_by_h[int(self.base_period)] = pd.Index([])
 
         event_df = pd.DataFrame(rows).sort_values("horizon").reset_index(drop=True)
@@ -1312,8 +1384,10 @@ class _LPDIDEngine:
             "panel": df, "event_study": event_df,
             "scalars": pd.DataFrame(scalar_rows),
             "psi_by_h": psi_by_h,
+            "psi_by_unit_h": psi_by_unit_h,
             "psi_by_scalar": psi_by_scalar,
             "cluster_universe": cu,
+            "unit_universe": uu,
             "n_obs": int(df.shape[0]),
             "n_treated_units": int(df.loc[df["_treated_ever"] == 1, unit].nunique()),
             "n_control_units": int(len(control_unit_ids)),
@@ -1407,7 +1481,7 @@ class _LPDIDEngine:
                 )
         core = self._fit_core(
             data, outcome, unit, time, first_treat, treatment, covariates,
-            compute_influence=(self.inference in {"cluster", "multiplier"}),
+            compute_influence=True,
         )
         rank_dropped = core.get("rank_dropped_columns", {})
         if rank_dropped:
@@ -1425,6 +1499,20 @@ class _LPDIDEngine:
                 warnings.warn(message, stacklevel=2)
         event_df = core["event_study"].copy()
         scalars = core["scalars"].copy()
+        (
+            unit_influence,
+            cluster_influence,
+            analytic_event_vcov,
+        ) = build_event_inference_surfaces(
+            event_df,
+            self.base_period,
+            core["psi_by_h"],
+            core["cluster_universe"],
+            core.get("psi_by_unit_h"),
+            core.get("unit_universe"),
+        )
+        active_event_vcov = analytic_event_vcov.copy()
+        bootstrap_draws = pd.DataFrame()
 
         multiplier_metadata = None
         if self.inference == "multiplier":
@@ -1506,12 +1594,34 @@ class _LPDIDEngine:
                     scalar_terms.append(term)
                 multiplier_metadata["scalar_terms"] = tuple(scalar_terms)
 
+        bootstrap_metadata = None
         if self.inference == "cluster_bootstrap":
-            event_df, scalars = _cluster_bootstrap(
+            event_df, scalars, boot = _cluster_bootstrap(
                 self, data, outcome, unit, time,
                 first_treat, treatment, covariates,
                 event_df, scalars,
             )
+            bootstrap_draws = boot["event_draws"].copy()
+            active_event_vcov = pd.DataFrame(
+                np.nan,
+                index=analytic_event_vcov.index,
+                columns=analytic_event_vcov.columns,
+                dtype=float,
+            )
+            if not boot["event_vcov"].empty:
+                hs = list(boot["event_vcov"].index)
+                active_event_vcov.loc[hs, hs] = boot["event_vcov"].to_numpy(
+                    dtype=float
+                )
+            bootstrap_metadata = {
+                "n_requested": boot["n_requested"],
+                "n_successful": boot["n_successful"],
+                "n_joint_event_successful": boot["n_joint_event_successful"],
+                "success_rate": boot["success_rate"],
+                "failures": boot["failures"],
+                "interval": "percentile",
+                "seed": self.seed,
+            }
 
         label = (
             "LPDID-RA"
@@ -1522,7 +1632,7 @@ class _LPDIDEngine:
             label += " [non-absorbing]"
 
         metadata = {
-            "package_version": "0.9.1",
+            "package_version": "0.9.2",
             "estimator_identity": (
                 "dube_2025_lpdid_ra"
                 if self.target_estimand == "ra"
@@ -1547,9 +1657,27 @@ class _LPDIDEngine:
             "omitted_overlapping_outcome_controls": core.get(
                 "omitted_overlapping_outcome_controls", {}
             ),
+            "event_study_vcov_source": (
+                "paired_cluster_bootstrap"
+                if self.inference == "cluster_bootstrap" else "cluster_sandwich"
+            ),
+            "influence_function_level": {
+                "unit": unit,
+                "cluster": self.cluster or unit,
+                "finite_sample_scaling": "active analytic CR1 scaling",
+            },
         }
         if multiplier_metadata is not None:
             metadata["multiplier"] = multiplier_metadata
+        if bootstrap_metadata is not None:
+            metadata["cluster_bootstrap"] = bootstrap_metadata
+
+        small_sample_details = build_small_sample_details(
+            core["event_study"],
+            self.base_period,
+            core.get("small_sample_correction", "none"),
+            self.inference,
+        )
 
         return LPDIDResults(
             estimator_name=label,
@@ -1570,4 +1698,10 @@ class _LPDIDEngine:
             target_estimand=self.target_estimand.upper(),
             nonabsorbing=self.nonabsorbing,
             covariates=list(covariates or []),
+            _event_study_vcov=active_event_vcov,
+            _analytic_event_study_vcov=analytic_event_vcov,
+            _influence_functions=unit_influence,
+            _cluster_influence_functions=cluster_influence,
+            _bootstrap_draws=bootstrap_draws,
+            _small_sample_correction_details=small_sample_details,
         )

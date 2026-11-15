@@ -1,4 +1,4 @@
-# pydrlpdid 0.9.1
+# pydrlpdid 0.9.2
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -471,6 +471,46 @@ with `unit="county_fips"` and request state inference with
 and uses the realized number of states for degrees of freedom. Units that move
 between clusters and missing cluster labels are rejected.
 
+Version 0.9.2 exposes the joint event-study inference objects directly:
+
+```python
+vcov = result.event_study_vcov
+unit_if = result.influence_functions
+cluster_if = result.cluster_influence_functions
+cr1 = result.small_sample_correction_details
+```
+
+Rows and columns of `event_study_vcov` are the reported lead and lag horizons,
+excluding the normalized reference period. Under analytic cluster inference,
+if `Psi` is `cluster_influence_functions`, then
+`event_study_vcov = Psi.T @ Psi`; its diagonal therefore equals the squared
+standard errors in `result.event_study`. `influence_functions` has one row per
+physical panel unit. Summing those rows by the cluster declared in `.fit()`
+reproduces `cluster_influence_functions`. These are finite-sample-scaled
+contributions tied to the fitted clustering convention, not independent
+observations or a license to change the cluster level after estimation.
+
+With `inference="cluster_bootstrap"`, `event_study_vcov` is instead the sample
+covariance of the jointly successful full event paths retained in
+`result.bootstrap_draws`. The analytic sandwich remains available separately
+as `result.analytic_event_study_vcov`. A draw that does not estimate the whole
+reported event path is excluded from this joint covariance, and the joint
+success count is recorded in bootstrap metadata. Failed or unsupported
+horizons remain explicit NaN rows and columns.
+
+`small_sample_correction_details` reports both CR1 conventions. For horizon
+`h`, the variance multiplier is
+`c_h = G_h/(G_h-1) * (n_h-1)/(n_h-K_h)` and the corresponding influence/SE
+multiplier is `sqrt(c_h)`. The table records `n_h`, `G_h`, `K_h`, both factors,
+and whether the correction applies to the active covariance. It does not
+rescale paired-bootstrap covariance a second time.
+
+For `dr-crossfit`, a coarser cluster must be declared when fitting—not only
+constructed afterward—so all observations from the same inference cluster
+remain in the same fold. The exposed unit contributions are useful for audits
+and valid nested aggregation, but they do not retroactively repair folds that
+split a cluster.
+
 Inference options are:
 
 - `cluster`: analytic cluster-robust inference (default);
@@ -481,14 +521,14 @@ Multiplier weights are selected with `bootstrap_weights="rademacher"`,
 `"mammen"`, or `"webb"`. Stochastic procedures record their seed, requested
 replications, and bootstrap diagnostics. Observation-level HC inference is
 not exposed because it ignores within-unit serial dependence in panel data.
-In `0.9.1`, `cluster_bootstrap` remains explicitly experimental; use at least
+In `0.9.2`, `cluster_bootstrap` remains explicitly experimental; use at least
 999 replications for reported work and inspect its success diagnostics.
 
 The legacy `horizons=(-5, 10)` syntax and tuple-valued `post_window=(0, 10)`
 remain available for replication code. New code should use `pre_window`,
 integer `post_window`, and `aggregate_window`.
 
-See `FORMAL_SPEC_0.9.1.md`, `theory/THEORY_DR_AB_IPT_0.9.0.md`,
+See `FORMAL_SPEC_0.9.2.md`, `theory/THEORY_DR_AB_IPT_0.9.0.md`,
 `theory/THEORY_DR_CROSSFIT_0.9.0.md`, and `RUN_REPLICATION.md`.
 
 ## License

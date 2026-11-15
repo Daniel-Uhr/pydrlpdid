@@ -18,6 +18,125 @@ import numpy as np
 import pandas as pd
 
 
+def build_event_inference_surfaces(
+    event_study: pd.DataFrame,
+    base_period,
+    psi_by_h: dict,
+    cluster_universe: pd.Index,
+    psi_by_unit_h: Optional[dict] = None,
+    unit_universe: Optional[pd.Index] = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build labeled influence matrices and their analytic covariance.
+
+    Contributions are already normalized and finite-sample corrected by the
+    estimator.  Unsupported or failed horizons remain explicit NaN columns;
+    the normalized base period is omitted from all three public surfaces.
+    """
+    if event_study.empty or "horizon" not in event_study:
+        empty = pd.DataFrame(dtype=float)
+        return empty, empty, empty
+    horizons = [
+        int(h) for h in event_study.sort_values("horizon")["horizon"].tolist()
+        if h != base_period
+    ]
+    horizon_index = pd.Index(horizons, name="horizon")
+    cluster_index = pd.Index(cluster_universe, name="cluster")
+    unit_index = pd.Index(
+        cluster_universe if unit_universe is None else unit_universe,
+        name="unit",
+    )
+    cluster_if = pd.DataFrame(
+        np.nan, index=cluster_index, columns=horizon_index, dtype=float
+    )
+    unit_if = pd.DataFrame(
+        np.nan, index=unit_index, columns=horizon_index, dtype=float
+    )
+    indexed = event_study.set_index("horizon")
+    valid_horizons: list[int] = []
+    for horizon in horizons:
+        row = indexed.loc[horizon]
+        if isinstance(row, pd.DataFrame):
+            row = row.iloc[0]
+        if not (
+            np.isfinite(row.get("estimate", np.nan))
+            and np.isfinite(row.get("se", np.nan))
+        ):
+            continue
+        cluster_values = psi_by_h.get(horizon)
+        if cluster_values is None:
+            continue
+        cluster_if[horizon] = cluster_values.reindex(
+            cluster_universe, fill_value=0.0
+        ).to_numpy(dtype=float)
+        if psi_by_unit_h is None:
+            unit_values = cluster_values
+        else:
+            unit_values = psi_by_unit_h.get(horizon)
+        if unit_values is not None:
+            unit_if[horizon] = unit_values.reindex(
+                unit_index, fill_value=0.0
+            ).to_numpy(dtype=float)
+        valid_horizons.append(horizon)
+
+    vcov = pd.DataFrame(
+        np.nan, index=horizon_index, columns=horizon_index, dtype=float
+    )
+    if valid_horizons:
+        matrix = cluster_if[valid_horizons].to_numpy(dtype=float)
+        vcov.loc[valid_horizons, valid_horizons] = matrix.T @ matrix
+    return unit_if, cluster_if, vcov
+
+
+def build_small_sample_details(
+    event_study: pd.DataFrame,
+    base_period,
+    correction: str,
+    inference: str,
+    nuisance_diagnostics: Optional[dict] = None,
+) -> pd.DataFrame:
+    """Create an auditable per-horizon finite-sample correction table."""
+    nuisance_diagnostics = nuisance_diagnostics or {}
+    rows: list[dict] = []
+    if event_study.empty or "horizon" not in event_study:
+        return pd.DataFrame()
+    for _, event_row in event_study.sort_values("horizon").iterrows():
+        horizon = int(event_row["horizon"])
+        if horizon == base_period:
+            continue
+        diagnostic = nuisance_diagnostics.get(horizon, {})
+        se_factor = diagnostic.get(
+            "small_sample_factor", event_row.get("small_sample_factor", np.nan)
+        )
+        variance_factor = diagnostic.get(
+            "small_sample_variance_factor",
+            event_row.get("small_sample_variance_factor", np.nan),
+        )
+        if np.isfinite(se_factor) and not np.isfinite(variance_factor):
+            variance_factor = float(se_factor) ** 2
+        rows.append({
+            "horizon": horizon,
+            "correction": str(correction),
+            "n_rows": diagnostic.get(
+                "n_inference_rows", event_row.get("n_inference_rows", np.nan)
+            ),
+            "n_clusters": diagnostic.get(
+                "n_inference_clusters", event_row.get("n_clusters", np.nan)
+            ),
+            "n_parameters": diagnostic.get(
+                "cr1_parameters", event_row.get("cr1_parameters", np.nan)
+            ),
+            "se_factor": se_factor,
+            "variance_factor": variance_factor,
+            "analytic_covariance": "cluster_sandwich",
+            "active_covariance": (
+                "paired_cluster_bootstrap"
+                if inference == "cluster_bootstrap" else "cluster_sandwich"
+            ),
+            "applied_to_active_covariance": inference != "cluster_bootstrap",
+        })
+    return pd.DataFrame(rows)
+
+
 def _sig_code(p: float) -> str:
     if p is None or not np.isfinite(p):
         return ""
@@ -58,6 +177,24 @@ class EventStudyResults:
     event_study_stable: pd.DataFrame = field(default_factory=pd.DataFrame)
     scalars: pd.DataFrame = field(default_factory=pd.DataFrame)
     metadata: dict = field(default_factory=dict)
+    _event_study_vcov: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
+    _analytic_event_study_vcov: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
+    _influence_functions: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
+    _cluster_influence_functions: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
+    _bootstrap_draws: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
+    _small_sample_correction_details: pd.DataFrame = field(
+        default_factory=pd.DataFrame, repr=False
+    )
 
     def __post_init__(self) -> None:
         """Expose diff-diff column aliases without removing native names."""
@@ -90,6 +227,42 @@ class EventStudyResults:
     @property
     def scalar_summaries(self) -> pd.DataFrame:
         return self.scalars
+
+    @property
+    def event_study_vcov(self) -> pd.DataFrame:
+        """Active horizon-by-horizon covariance matrix.
+
+        The matrix follows the selected inference method. Analytic cluster
+        and multiplier fits use the cluster influence covariance; paired
+        cluster bootstrap fits use the covariance of jointly successful
+        full-reestimation draws.
+        """
+        return self._event_study_vcov.copy()
+
+    @property
+    def analytic_event_study_vcov(self) -> pd.DataFrame:
+        """Analytic cluster-sandwich covariance, irrespective of active inference."""
+        return self._analytic_event_study_vcov.copy()
+
+    @property
+    def influence_functions(self) -> pd.DataFrame:
+        """Finite-sample-corrected panel-unit contributions by horizon."""
+        return self._influence_functions.copy()
+
+    @property
+    def cluster_influence_functions(self) -> pd.DataFrame:
+        """Contributions summed at the declared inference-cluster level."""
+        return self._cluster_influence_functions.copy()
+
+    @property
+    def bootstrap_draws(self) -> pd.DataFrame:
+        """Jointly successful event-study draws from paired cluster bootstrap."""
+        return self._bootstrap_draws.copy()
+
+    @property
+    def small_sample_correction_details(self) -> pd.DataFrame:
+        """Per-horizon CR1 dimensions and variance/SE multipliers."""
+        return self._small_sample_correction_details.copy()
 
     @property
     def aggregates(self) -> pd.DataFrame:

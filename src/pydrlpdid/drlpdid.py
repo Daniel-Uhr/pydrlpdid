@@ -52,7 +52,11 @@ from ._panel_utils import (
     prepare_panel,
     precompute_ccs,
 )
-from ._results import DRLPDIDResults
+from ._results import (
+    DRLPDIDResults,
+    build_event_inference_surfaces,
+    build_small_sample_details,
+)
 from ._aggregation import horizon_aggregate, normalize_aggregations
 from ._crossfit import (
     assign_member_folds,
@@ -881,6 +885,7 @@ def _compute_ra(
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
     or_training_sample: Optional[pd.DataFrame] = None,
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Regression-adjustment ATT-h estimator.
 
@@ -927,6 +932,7 @@ def _compute_ra(
     ).astype(float)
     z_train = _build_exog_from_fit(fit_or, training_sample)
     cluster_ids = training_sample[unit].to_numpy()
+    unit_ids = training_sample[panel_unit or unit].to_numpy()
 
     n_params = int(len(beta_hat) + 1)
     diagnostics = {
@@ -972,7 +978,8 @@ def _compute_ra(
         return g
 
     infl = stacked_influence(
-        theta_hat, moments_obs, cluster_ids, target_grad=target_grad
+        theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
+        unit_ids=unit_ids,
     )
     psi = infl["psi"].reshape(-1)
     return {
@@ -980,6 +987,10 @@ def _compute_ra(
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(
             psi, index=pd.Index(infl["cluster_labels"]), dtype=float
+        ),
+        "psi_by_unit": pd.Series(
+            infl["psi_by_unit"].reshape(-1),
+            index=pd.Index(infl["unit_labels"]), dtype=float,
         ),
         "n_moment_parameters": n_params,
         "n_inference_rows": int(len(training_sample)),
@@ -1000,6 +1011,7 @@ def _compute_ipw(
     ps_time_varying_slopes: bool,
     compute_influence: bool,
     balance_penalty: float = 0.0,
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """IPW ATT-h estimator.
 
@@ -1024,6 +1036,7 @@ def _compute_ipw(
     y = np.asarray(local_sample["outcome_local"], dtype=float)
     d = np.asarray(local_sample["D_local"], dtype=float)
     cluster_ids = local_sample[unit].to_numpy()
+    unit_ids = local_sample[panel_unit or unit].to_numpy()
 
     if ps_method in {"improved", "approximate"}:
         fit_ps, e_hat = _fit_ps_ipt(
@@ -1122,7 +1135,8 @@ def _compute_ipw(
         return g
 
     infl = stacked_influence(
-        theta_hat, moments_obs, cluster_ids, target_grad=target_grad
+        theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
+        unit_ids=unit_ids,
     )
     psi = infl["psi"].reshape(-1)
     return {
@@ -1130,6 +1144,10 @@ def _compute_ipw(
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(
             psi, index=pd.Index(infl["cluster_labels"]), dtype=float
+        ),
+        "psi_by_unit": pd.Series(
+            infl["psi_by_unit"].reshape(-1),
+            index=pd.Index(infl["unit_labels"]), dtype=float,
         ),
         "n_moment_parameters": n_params,
         "n_inference_rows": int(len(local_sample)),
@@ -1150,6 +1168,7 @@ def _compute_dr_generic(
     ps_time_varying_slopes: bool,
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Doubly robust ATT-h estimator (generic logit + OLS specification).
 
@@ -1174,6 +1193,7 @@ def _compute_dr_generic(
     y = np.asarray(local_sample["outcome_local"], dtype=float)
     d = np.asarray(local_sample["D_local"], dtype=float)
     cluster_ids = local_sample[unit].to_numpy()
+    unit_ids = local_sample[panel_unit or unit].to_numpy()
 
     ps_controls = list(ps_controls or [])
     or_controls = list(or_controls or [])
@@ -1246,7 +1266,8 @@ def _compute_dr_generic(
         return g
 
     infl = stacked_influence(
-        theta_hat, moments_obs, cluster_ids, target_grad=target_grad
+        theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
+        unit_ids=unit_ids,
     )
     psi = infl["psi"].reshape(-1)
     return {
@@ -1254,6 +1275,10 @@ def _compute_dr_generic(
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(
             psi, index=pd.Index(infl["cluster_labels"]), dtype=float
+        ),
+        "psi_by_unit": pd.Series(
+            infl["psi_by_unit"].reshape(-1),
+            index=pd.Index(infl["unit_labels"]), dtype=float,
         ),
         "n_moment_parameters": n_params,
         "n_inference_rows": int(len(local_sample)),
@@ -1275,6 +1300,7 @@ def _compute_dr_improved(
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
     balance_penalty: float = 0.0,
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Exact or approximate-tilting augmented ATT-h estimator.
 
@@ -1301,6 +1327,7 @@ def _compute_dr_improved(
     y = np.asarray(local_sample["outcome_local"], dtype=float)
     d = np.asarray(local_sample["D_local"], dtype=float)
     cluster_ids = local_sample[unit].to_numpy()
+    unit_ids = local_sample[panel_unit or unit].to_numpy()
     ps_controls = list(ps_controls or [])
     or_controls = list(or_controls or [])
 
@@ -1480,7 +1507,8 @@ def _compute_dr_improved(
         return g
 
     infl = stacked_influence(
-        theta_hat, moments_obs, cluster_ids, target_grad=target_grad
+        theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
+        unit_ids=unit_ids,
     )
     psi = infl["psi"].reshape(-1)
     return {
@@ -1488,6 +1516,10 @@ def _compute_dr_improved(
         "se": se_from_influence(psi),
         "psi_by_cluster": pd.Series(
             psi, index=pd.Index(infl["cluster_labels"]), dtype=float
+        ),
+        "psi_by_unit": pd.Series(
+            infl["psi_by_unit"].reshape(-1),
+            index=pd.Index(infl["unit_labels"]), dtype=float,
         ),
         "n_moment_parameters": n_params,
         "n_inference_rows": int(len(local_sample)),
@@ -1568,6 +1600,7 @@ def _compute_dr_crossfit(
     pscore_trim: Optional[float],
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
+    panel_unit: Optional[str] = None,
 ) -> dict:
     """Cross-fitted Chang score on one pooled local-horizon stack.
 
@@ -1702,6 +1735,9 @@ def _compute_dr_crossfit(
     estimate = float(score_numerator.sum() / event_count)
     row_influence = (score_numerator - d * estimate) / event_count
     psi = pd.Series(row_influence).groupby(sample[unit], sort=False).sum()
+    psi_unit = pd.Series(row_influence).groupby(
+        sample[panel_unit or unit], sort=False
+    ).sum()
     diagnostics = {
         "cross_fit_folds": int(n_folds),
         "cross_fit_active_folds": int(len(fold_counts)),
@@ -1733,6 +1769,7 @@ def _compute_dr_crossfit(
     }
     if compute_influence:
         result["psi_by_cluster"] = psi.astype(float)
+        result["psi_by_unit"] = psi_unit.astype(float)
     return result
 
 
@@ -2211,7 +2248,7 @@ class DRLPDID:
             )
         if self.inference == "cluster_bootstrap":
             warnings.warn(
-                "cluster_bootstrap is experimental in pydrlpdid 0.9.1. "
+                "cluster_bootstrap is experimental in pydrlpdid 0.9.2. "
                 "Use at least 999 replications for reported results and "
                 "inspect bootstrap success diagnostics.",
                 UserWarning,
@@ -2334,6 +2371,7 @@ class DRLPDID:
             or_controls,
             compute_influence,
             or_training_sample=or_training,
+            panel_unit=unit,
         )
         result["n_event_rows"] = int(local["D_local"].eq(1).sum())
         result.update(support_diagnostics)
@@ -2348,6 +2386,7 @@ class DRLPDID:
         or_controls: List[str],
         compute_influence: bool,
         or_training_sample: Optional[pd.DataFrame] = None,
+        panel_unit: Optional[str] = None,
     ) -> dict:
         """Dispatch to the appropriate semiparametric estimator."""
         balance_penalty = 0.0
@@ -2374,6 +2413,7 @@ class DRLPDID:
                 local_sample, unit, time, or_controls, compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 or_training_sample=or_training_sample,
+                panel_unit=panel_unit,
             )
         elif self._family == "ipw":
             result = _compute_ipw(
@@ -2387,6 +2427,7 @@ class DRLPDID:
                 self.ps_time_varying_slopes,
                 compute_influence,
                 balance_penalty=balance_penalty,
+                panel_unit=panel_unit,
             )
         elif self._family == "crossfit":
             result = _compute_dr_crossfit(
@@ -2402,6 +2443,7 @@ class DRLPDID:
                 pscore_trim=self.pscore_trim,
                 compute_influence=compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
+                panel_unit=panel_unit,
             )
         elif self._ps_method == "generic":
             result = _compute_dr_generic(
@@ -2415,6 +2457,7 @@ class DRLPDID:
                 self.ps_time_varying_slopes,
                 compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
+                panel_unit=panel_unit,
             )
         else:
             result = _compute_dr_improved(
@@ -2429,6 +2472,7 @@ class DRLPDID:
                 compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 balance_penalty=balance_penalty,
+                panel_unit=panel_unit,
             )
 
         if self._ps_method == "approximate":
@@ -2462,9 +2506,12 @@ class DRLPDID:
                 * ((n - 1.0) / (n - k_reference))
             ))
             result["psi_by_cluster"] = factor * result["psi_by_cluster"]
+            if "psi_by_unit" in result:
+                result["psi_by_unit"] = factor * result["psi_by_unit"]
             result["se"] = se_from_influence(result["psi_by_cluster"].to_numpy())
             result["cr1_parameters"] = k_reference
         result["small_sample_factor"] = factor
+        result["small_sample_variance_factor"] = float(factor ** 2)
         result["covariance_estimator"] = "cluster_sandwich"
         return result
 
@@ -2572,7 +2619,9 @@ class DRLPDID:
         stack_controls = list(dict.fromkeys(ps_controls + or_controls))
         stack_user_covariates = all_base_covariates
         cluster_universe = pd.Index(df[inference_cluster].dropna().unique())
+        unit_universe = pd.Index(df[unit].dropna().unique())
         psi_by_h: Dict[int, pd.Series] = {}
+        psi_by_unit_h: Dict[int, pd.Series] = {}
         clusters_by_h: Dict[int, pd.Index] = {}
         rows: list[dict] = []
         unsupported_horizons: dict[int, str] = {}
@@ -2642,6 +2691,7 @@ class DRLPDID:
                 row["horizon_status"] = "unsupported"
                 rows.append(row)
                 psi_by_h[int(h)] = pd.Series(0.0, index=cluster_universe)
+                psi_by_unit_h[int(h)] = pd.Series(0.0, index=unit_universe)
                 clusters_by_h[int(h)] = pd.Index([])
                 continue
 
@@ -2671,6 +2721,7 @@ class DRLPDID:
                     ps_controls_h, or_controls_h,
                     compute_influence,
                     or_training_sample=or_training,
+                    panel_unit=unit,
                 )
             except (NuisanceConvergenceError, JacobianError, InferenceError) as exc:
                 message = str(exc)
@@ -2705,6 +2756,7 @@ class DRLPDID:
                 })
                 rows.append(row)
                 psi_by_h[int(h)] = pd.Series(0.0, index=cluster_universe)
+                psi_by_unit_h[int(h)] = pd.Series(0.0, index=unit_universe)
                 clusters_by_h[int(h)] = pd.Index([])
                 continue
 
@@ -2724,6 +2776,7 @@ class DRLPDID:
                     or key.startswith("pscore_")
                     or key in {
                         "control_weight_ess", "small_sample_factor",
+                        "small_sample_variance_factor",
                         "cr1_parameters", "covariance_estimator",
                         "n_moment_parameters", "n_inference_rows",
                         "n_inference_clusters",
@@ -2741,6 +2794,12 @@ class DRLPDID:
             )
             psi_by_h[int(h)] = local_psi.reindex(
                 cluster_universe, fill_value=0.0
+            )
+            local_unit_psi = fit.get(
+                "psi_by_unit", pd.Series(0.0, index=unit_universe)
+            )
+            psi_by_unit_h[int(h)] = local_unit_psi.reindex(
+                unit_universe, fill_value=0.0
             )
             row = _make_row(
                 h, est, se, self.alpha,
@@ -2767,6 +2826,7 @@ class DRLPDID:
                     "n_stable_one_control_rows": 0,
                 })
             psi_by_h[-1] = pd.Series(0.0, index=cluster_universe)
+            psi_by_unit_h[-1] = pd.Series(0.0, index=unit_universe)
             clusters_by_h[-1] = pd.Index([])
 
         event_df = pd.DataFrame(rows).sort_values("horizon").reset_index(drop=True)
@@ -3027,7 +3087,7 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.9.1",
+            "package_version": "0.9.2",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3191,7 +3251,9 @@ class DRLPDID:
             "scalar_specs": scalar_specs,
             "psi_by_scalar": psi_by_scalar,
             "psi_by_h": psi_by_h,
+            "psi_by_unit_h": psi_by_unit_h,
             "cluster_universe": cluster_universe,
+            "unit_universe": unit_universe,
             "n_obs": int(df.shape[0]),
             "n_treated_units": int(df.loc[df["_treated_ever"] == 1, unit].nunique()),
             "n_control_units": int(len(control_unit_ids)),
@@ -3355,7 +3417,11 @@ class DRLPDID:
                     "Each panel unit must belong to exactly one inference cluster."
                 )
 
-        compute_influence = self.inference in {"cluster", "multiplier"}
+        # The original-sample analytic influence surfaces are retained for
+        # every inference mode. Cluster-bootstrap refits still skip influence
+        # construction, but the fitted result remains auditable and exposes
+        # both analytic contributions and the active bootstrap covariance.
+        compute_influence = True
         core = self._fit_core(
             data_for_fit, outcome, unit, time, first_treat, treatment, covariates,
             compute_influence=compute_influence,
@@ -3369,6 +3435,20 @@ class DRLPDID:
         )
         event_df = core["event_study"].copy()
         scalars = core["scalars"].copy()
+        (
+            unit_influence,
+            cluster_influence,
+            analytic_event_vcov,
+        ) = build_event_inference_surfaces(
+            event_df,
+            self.base_period,
+            core["psi_by_h"],
+            core["cluster_universe"],
+            core.get("psi_by_unit_h"),
+            core.get("unit_universe"),
+        )
+        active_event_vcov = analytic_event_vcov.copy()
+        bootstrap_draws = pd.DataFrame()
 
         if self.inference == "multiplier":
             rng = np.random.default_rng(self.seed)
@@ -3449,6 +3529,13 @@ class DRLPDID:
             original = {
                 "event_index": event_df["horizon"].tolist(),
                 "event_hat": dict(zip(event_df["horizon"], event_df["estimate"])),
+                "event_covariance_horizons": [
+                    int(row["horizon"])
+                    for _, row in event_df.iterrows()
+                    if int(row["horizon"]) != self.base_period
+                    and np.isfinite(row["estimate"])
+                    and np.isfinite(row["se"])
+                ],
                 "scalar_terms": (
                     scalars["term"].tolist() if "term" in scalars else []
                 ),
@@ -3516,11 +3603,24 @@ class DRLPDID:
             core["metadata"]["cluster_bootstrap"] = {
                 "n_requested": boot["n_requested"],
                 "n_successful": boot["n_successful"],
+                "n_joint_event_successful": boot["n_joint_event_successful"],
                 "success_rate": boot["success_rate"],
                 "failures": boot["failures"],
                 "interval": "percentile",
                 "seed": self.seed,
             }
+            bootstrap_draws = boot["event_draws"].copy()
+            active_event_vcov = pd.DataFrame(
+                np.nan,
+                index=analytic_event_vcov.index,
+                columns=analytic_event_vcov.columns,
+                dtype=float,
+            )
+            if not boot["event_vcov"].empty:
+                hs = list(boot["event_vcov"].index)
+                active_event_vcov.loc[hs, hs] = boot["event_vcov"].to_numpy(
+                    dtype=float
+                )
 
         for frame in (event_df, scalars):
             if not frame.empty:
@@ -3532,6 +3632,31 @@ class DRLPDID:
             scalars = scalars.iloc[0:0].copy()
         if only_pooled:
             event_df = event_df.iloc[0:0].copy()
+            empty_surface = pd.DataFrame(dtype=float)
+            unit_influence = empty_surface.copy()
+            cluster_influence = empty_surface.copy()
+            analytic_event_vcov = empty_surface.copy()
+            active_event_vcov = empty_surface.copy()
+            bootstrap_draws = empty_surface.copy()
+
+        small_sample_details = build_small_sample_details(
+            core["event_study"],
+            self.base_period,
+            self.small_sample_correction,
+            self.inference,
+            core["metadata"].get("nuisance_diagnostics", {}),
+        )
+        if only_pooled:
+            small_sample_details = small_sample_details.iloc[0:0].copy()
+        core["metadata"]["event_study_vcov_source"] = (
+            "paired_cluster_bootstrap"
+            if self.inference == "cluster_bootstrap" else "cluster_sandwich"
+        )
+        core["metadata"]["influence_function_level"] = {
+            "unit": unit,
+            "cluster": self.cluster or unit,
+            "finite_sample_scaling": "active analytic CR1 scaling",
+        }
 
         result = DRLPDIDResults(
             estimator_name=core["metadata"]["estimator_label"],
@@ -3554,6 +3679,12 @@ class DRLPDID:
             dr_method=self.dr_method,
             covariates=core["metadata"].get("covariates", list(covariates or [])),
             target_estimand="ATT",
+            _event_study_vcov=active_event_vcov,
+            _analytic_event_study_vcov=analytic_event_vcov,
+            _influence_functions=unit_influence,
+            _cluster_influence_functions=cluster_influence,
+            _bootstrap_draws=bootstrap_draws,
+            _small_sample_correction_details=small_sample_details,
         )
         self.results_ = result
         self.is_fitted_ = True

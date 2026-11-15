@@ -110,6 +110,7 @@ def stacked_influence(
     eps: float = 1e-6,
     *,
     condition_limit: float = 1e12,
+    unit_ids=None,
 ) -> dict:
     """Compute the cluster sandwich for a just-identified moment system.
 
@@ -135,6 +136,12 @@ def stacked_influence(
         raise ValueError("The sample is empty for cluster-influence computation.")
 
     cluster_ids = pd.Series(cluster_ids).reset_index(drop=True)
+    if unit_ids is None:
+        unit_ids = cluster_ids.copy()
+    else:
+        unit_ids = pd.Series(unit_ids).reset_index(drop=True)
+        if len(unit_ids) != n:
+            raise ValueError("unit_ids must have one label per moment row.")
     scores = pd.DataFrame(m_i)
     scores["_cluster"] = cluster_ids.to_numpy()
     grouped = scores.groupby("_cluster", sort=False).sum()
@@ -171,21 +178,35 @@ def stacked_influence(
         "jacobian_condition": cond,
     }
     if target_grad is None:
+        psi_obs = -(m_i @ Ainv.T) / n
         psi = -(S @ Ainv.T) / n
+        unit_frame = pd.DataFrame(psi_obs)
+        unit_frame["_unit"] = unit_ids.to_numpy()
+        unit_grouped = unit_frame.groupby("_unit", sort=False).sum()
         return {
             "cluster_labels": cluster_labels,
             "psi": psi,
+            "unit_labels": unit_grouped.index.to_list(),
+            "psi_by_unit": unit_grouped.to_numpy(dtype=float),
             "covariance": covariance_full,
             **common,
         }
 
     g = np.asarray(target_grad(theta_hat), dtype=float).reshape(-1, 1)
     v = (Ainv.T @ g).reshape(-1)
+    psi_obs = -(m_i @ v) / n
     psi_tau = -(S @ v) / n
+    unit_frame = pd.DataFrame({
+        "_unit": unit_ids.to_numpy(),
+        "_psi": psi_obs,
+    })
+    unit_grouped = unit_frame.groupby("_unit", sort=False)["_psi"].sum()
     covariance_target = g.T @ covariance_full @ g
     return {
         "cluster_labels": cluster_labels,
         "psi": psi_tau.reshape(-1, 1),
+        "unit_labels": unit_grouped.index.to_list(),
+        "psi_by_unit": unit_grouped.to_numpy(dtype=float).reshape(-1, 1),
         "covariance": covariance_target,
         "target_gradient": g.reshape(-1),
         **common,
@@ -299,9 +320,38 @@ def run_cluster_bootstrap(
             f"required {float(min_success_rate):.1%}. Failures: {detail}."
         )
 
+    event_draws = pd.DataFrame(B_event)
+    active_event_index = list(
+        original_estimates.get(
+            "event_covariance_horizons",
+            [
+                h for h in event_index
+                if np.isfinite(original_estimates["event_hat"].get(h, np.nan))
+            ],
+        )
+    )
+    if active_event_index:
+        joint_mask = np.isfinite(
+            event_draws[active_event_index].to_numpy(dtype=float)
+        ).all(axis=1)
+        joint_event_draws = event_draws.loc[joint_mask, active_event_index].copy()
+    else:
+        joint_event_draws = pd.DataFrame(index=event_draws.index)
+    n_joint_valid = int(len(joint_event_draws))
+    if active_event_index and n_joint_valid / n_bootstrap < float(min_success_rate):
+        raise RuntimeError(
+            "Cluster bootstrap has only "
+            f"{n_joint_valid}/{n_bootstrap} jointly finite event-study paths, "
+            "below min_success_rate."
+        )
+
     event_rows = []
     for h in event_index:
-        draws = np.asarray(B_event[h], dtype=float)
+        draws = (
+            joint_event_draws[h].to_numpy(dtype=float)
+            if h in active_event_index
+            else np.asarray(B_event[h], dtype=float)
+        )
         n_valid = int(np.isfinite(draws).sum())
         if not np.isfinite(original_estimates["event_hat"][h]):
             event_rows.append({
@@ -310,7 +360,7 @@ def run_cluster_bootstrap(
                 "n_bootstrap_valid": n_valid,
             })
             continue
-        if n_valid / n_bootstrap < float(min_success_rate):
+        if h in active_event_index and n_valid / n_bootstrap < float(min_success_rate):
             raise RuntimeError(
                 f"Cluster bootstrap horizon h={h} has only {n_valid}/{n_bootstrap} "
                 "finite estimates, below min_success_rate."
@@ -337,6 +387,24 @@ def run_cluster_bootstrap(
         t = original_estimates["scalar_hat"][term] / se if np.isfinite(se) and se > 0 else np.nan
         scalar_rows.append({"term": term, "se": se, "ci_lower": lo, "ci_upper": hi, "p_value": p, "t_stat": t, "n_bootstrap_valid": n_valid})
 
+    if len(active_event_index) == 0:
+        event_vcov = pd.DataFrame(dtype=float)
+    elif n_joint_valid <= 1:
+        event_vcov = pd.DataFrame(
+            np.nan,
+            index=pd.Index(active_event_index, name="horizon"),
+            columns=pd.Index(active_event_index, name="horizon"),
+        )
+    else:
+        covariance = np.atleast_2d(
+            np.cov(joint_event_draws.to_numpy(dtype=float), rowvar=False, ddof=1)
+        )
+        event_vcov = pd.DataFrame(
+            covariance,
+            index=pd.Index(active_event_index, name="horizon"),
+            columns=pd.Index(active_event_index, name="horizon"),
+        )
+
     return {
         "event_boot": pd.DataFrame(
             event_rows,
@@ -348,7 +416,10 @@ def run_cluster_bootstrap(
         ),
         "n_requested": int(n_bootstrap),
         "n_successful": int(n_successful),
+        "n_joint_event_successful": int(n_joint_valid),
         "success_rate": float(success_rate),
         "failures": dict(failures),
+        "event_draws": joint_event_draws.reset_index(drop=True),
+        "event_vcov": event_vcov,
     }
 

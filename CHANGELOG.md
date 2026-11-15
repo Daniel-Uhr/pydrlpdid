@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.2
+
+- Exposes `result.event_study_vcov`, a labeled horizon-by-horizon covariance
+  matrix that excludes the normalized reference period. Its diagonal is
+  tested against the squared event-study standard errors.
+- Exposes finite-sample-scaled `result.influence_functions` at the physical
+  panel-unit level and `result.cluster_influence_functions` after aggregation
+  to the cluster declared at fit time.
+- Retains `result.analytic_event_study_vcov` when paired cluster bootstrap is
+  active, so analytic and resampling uncertainty remain distinguishable.
+- Makes paired cluster bootstrap store jointly successful full event paths in
+  `result.bootstrap_draws` and compute the active event-study covariance from
+  those same draws.
+- Adds `result.small_sample_correction_details`, reporting horizon-specific
+  sample dimensions, cluster counts, parameter counts, CR1 variance and
+  standard-error factors, and the covariance source actually used.
+- Keeps failed and unsupported horizons explicit as NaN rows and columns in
+  every inferential surface rather than silently changing the event path.
+- Keeps `only_pooled=True` semantically clean by hiding event-study influence
+  and covariance objects together with the event-study table.
+- Adds covariance-contract tests for DRLPDID, LPDID, coarser clustering,
+  multiplier inference, paired bootstrap, PMD normalization, and defensive
+  result copies.
+
 ## 0.9.1
 
 - Exposes the application-level switching selectors `switch_in`,

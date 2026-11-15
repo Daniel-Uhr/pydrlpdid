@@ -339,6 +339,38 @@ class LPDID:
                         result.event_study.loc[base, column] = float("nan")
                 if "n_clusters" in result.event_study:
                     result.event_study.loc[base, "n_clusters"] = float("nan")
+                # PMD changes the internal multi-period baseline but retains
+                # h=-1 as the public normalization.  The reference period is
+                # therefore removed from every inferential surface after the
+                # public normalization is applied.
+                for attribute in (
+                    "_event_study_vcov",
+                    "_analytic_event_study_vcov",
+                ):
+                    surface = getattr(result, attribute)
+                    if -1 in surface.index or -1 in surface.columns:
+                        setattr(
+                            result,
+                            attribute,
+                            surface.drop(index=-1, columns=-1, errors="ignore"),
+                        )
+                for attribute in (
+                    "_influence_functions",
+                    "_cluster_influence_functions",
+                    "_bootstrap_draws",
+                ):
+                    surface = getattr(result, attribute)
+                    if -1 in surface.columns:
+                        setattr(
+                            result,
+                            attribute,
+                            surface.drop(columns=-1),
+                        )
+                details = result._small_sample_correction_details
+                if not details.empty and "horizon" in details:
+                    result._small_sample_correction_details = details.loc[
+                        details["horizon"].ne(-1)
+                    ].reset_index(drop=True)
         result.metadata.update(
             {
                 "public_api": "literature_standard_lpdid",
@@ -391,6 +423,15 @@ class LPDID:
             result.scalars = result.scalars.iloc[0:0].copy()
         if only_pooled:
             result.event_study = result.event_study.iloc[0:0].copy()
+            for attribute in (
+                "_event_study_vcov",
+                "_analytic_event_study_vcov",
+                "_influence_functions",
+                "_cluster_influence_functions",
+                "_bootstrap_draws",
+                "_small_sample_correction_details",
+            ):
+                setattr(result, attribute, pd.DataFrame(dtype=float))
         self.results_ = result
         self.is_fitted_ = True
         return result
