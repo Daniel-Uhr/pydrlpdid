@@ -1,7 +1,125 @@
 # Changelog
 
+## 0.11.1
+
+- Move `EfficientDRLPDID` and `EfficientDRLPDIDResults` to `pyFCDSB` 0.0.2.
+  Import both from `pyfcdsb`. See `MIGRATION_0.11.1.md`.
+- Add `outcome_regression="wls"` or `"ols"` to the two doubly robust tilting
+  methods. WLS is the default for both `dr-ipt` and `dr-ab-ipt` and uses each
+  method's own odds. Inference accounts for the dependence of the WLS regression
+  on the estimated odds. For both DR-AB-IPT regression choices, the sandwich
+  also propagates the empirical covariate variances in the penalty metric.
+- For the outcome-regression convention used by `dr-ab-ipt` in 0.11.0, set
+  `outcome_regression="ols"`. When comparing exact and approximate balance at
+  a common unweighted regression, specify `"ols"` for both.
+
+## 0.11.0
+
+- Move `FCDSB`, its `from_diff_diff` adapter, and the `DRLPDIDCATT` estimator to
+  the separate `pyFCDSB` distribution. Import them from `pyfcdsb`.
+- Keep `LPDID`, `DRLPDID`, and `EfficientDRLPDID` in the core distribution.
+  EfficientDRLPDID continues to expose the cell effects, cluster contributions
+  and covariance needed for downstream applications. See `MIGRATION_0.11.0.md`.
+
+## 0.10.1
+
+- Uses covariates in their supplied units for the `EfficientDRLPDID` PT-All
+  kernel and its bandwidth, in both absorbing and observed-path designs.
+  Supply standardized covariates to reproduce the previous kernel scale.
+- Adds opt-in `placebo_window` for absorbing adoption. Reports pre-treatment
+  diagnostics and joint event-study covariance with the post-treatment path.
+  The post-treatment aggregates and cell surfaces keep their existing scope.
+
+## 0.10.0 — Experimental Post-History and FCDSB
+
+This is a historical development entry. The experimental interfaces below
+moved to `pyFCDSB` in 0.11.0 and 0.11.1.
+
+- Adds the experimental estimator-agnostic `FCDSB` post-estimation layer for
+  fixed-composition dynamic ATT paths in absorbing staggered-adoption designs.
+- Requires explicit fixed cohort weights, a researcher-supplied curvature
+  bound, the observed calendar endpoint, and certification that valid support
+  closure has been exhausted. There is no hidden or data-selected tail bound.
+- Exposes the supported-cell loading matrix `L`, innovation loading matrix
+  `B`, conditional identified sets, finite-contrast support values, joint
+  influence transformations, and simultaneous outer confidence bands.
+- Rejects switch-ins, negative event time, internal gaps, overlap/control or
+  numerical failures, and any missing cell not certified as calendar-future.
+- Extends `EfficientDRLPDIDResults` with supported-cell influence functions,
+  cluster-aggregated cell contributions, and their joint covariance matrix.
+
+- Adds an explicit, backward-compatible pre-entry history route to
+  `EfficientDRLPDID(pt_assumption="post")` through
+  `time_varying_covariates`, `covariate_lags`, `outcome_lags`,
+  `outcome_change_lags`, and `treatment_lags`.
+- Interprets every lag as a strictly positive position in the ordered panel,
+  so contemporaneous and post-entry variables cannot enter silently.
+- Keeps legacy `covariates=` time invariant and rejects time-varying histories
+  for `pt_assumption="all"` and the absorbing `first_treat=` interface until
+  their separate theory and covariance estimation are certified.
+- Adds cell-level history labels, complete-history counts, missingness policy,
+  composition-inference metadata, manual DR-score tests, anti-leakage tests,
+  and backward-compatibility tests.
+- The first implementation uses the full-sample degree-one nuisance basis.
+  Flexible/cross-fitted histories remain a documented future extension and
+  are not implied by this release candidate.
+- Hardens the experimental route by rejecting `switch_in="onset"`, nonzero
+  nonabsorbing anticipation, missing clusters, and nonconsecutive calendars.
+- Replaces silent nuisance fallbacks with
+  `nuisance_failure={"error","constant"}`. History defaults to fail-closed;
+  the explicit constant ratio is `n_event/n_control`, never an arbitrary one.
+- Allows `ratio_clip=None` for no clipping and reports raw ratio ranges,
+  clipping shares, rank, conditioning, nuisance models, and fallback reasons
+  by cell. The metadata never equates a clipped ratio with a correct ratio.
+- Exposes `result.cell_attempts`, preserving every attempted reference/horizon
+  cell with an identified/unsupported status and a machine-readable reason.
+- Removes and reports history columns that are constant on a cell's actual
+  event/control risk set before nuisance fitting. In particular,
+  `treatment_lags=(1,)` is structurally zero for sustained entries versus
+  stable-zero controls and no longer causes a rank fallback.
+- Adds internal cluster-level nuisance cross-fitting for the same
+  `EfficientDRLPDID-Post` estimator through `nuisance_folds` and
+  `nuisance_random_state`. The default `nuisance_folds=1` preserves the
+  full-sample route exactly; folds of two or more are restricted to sustained
+  observed paths and fail closed on training support or rank failure.
+- Freezes one seeded cluster split across every cell and horizon, uses
+  training-complement preprocessing and nuisance fits, and estimates each
+  cell from global out-of-fold score/event totals rather than a mean of fold
+  ratios. Intercept-only histories bypass cross-fitting exactly.
+- Exposes `fold_assignments`, cell/fold `nuisance_diagnostics`, and conservative
+  cross-fit metadata. No learner-object API or `All-History` cross-fitting is
+  introduced.
+- Treats an explicitly declared intercept-only nuisance exactly as the control
+  mean and `n_event/n_control`, including the one-control case, rather than as
+  a fallback from a failed richer basis.
+- Adds opt-in `cell_failure_policy="drop_design"` for a separately labelled
+  supported-composition ATT. Only outcome-free support/design failures may be
+  excluded; every exclusion is recorded and outcome-dependent failures remain
+  fail-closed. The default full-composition policy remains `"error"`.
+- Adds pre-nuisance `min_cell_controls` (integer, default one). Higher values
+  define an explicit supported-composition restriction, record every cell
+  excluded below the threshold, and leave the algebraically valid one-control
+  case available under the default.
+
 ## 0.9.2
 
+- Adds the separate public `EfficientDRLPDID` estimator with internal
+  `pt_assumption={"post","all"}` choices. `post` is the just-identified
+  path-specific DR boundary; `all` combines the declared finite moment
+  dictionary within each reference-date/horizon cell before aggregation.
+- Reproduces the absorbing `EfficientDiD`/CSX boundary under aligned inputs,
+  including the complete PT-All dictionary, degree-one sieve nuisances,
+  conditional `Omega*(X)`, signal-preserving ridge GLS, and unit-level EIFs.
+- Extends the system to repeated nonabsorbing switch-ins with stable-zero
+  controls, event-share aggregation, and inference that sums repeated event
+  contributions within the physical panel unit or declared higher cluster.
+- Exposes `cell_effects`, `moment_weights`, and `condition_diagnostics` on
+  `EfficientDRLPDIDResults`. Continuous-covariate PT-All estimates are labeled
+  as efficient within the declared finite primitive span; unrestricted global
+  semiparametric efficiency is not claimed.
+- Keeps every requested `EfficientDRLPDID` horizon explicit. Unsupported
+  horizons and their covariance rows are missing, and scalar post summaries
+  require the complete requested window instead of silently changing target.
 - Exposes `result.event_study_vcov`, a labeled horizon-by-horizon covariance
   matrix that excludes the normalized reference period. Its diagonal is
   tested against the squared event-study standard errors.

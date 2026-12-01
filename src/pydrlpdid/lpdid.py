@@ -651,6 +651,7 @@ def _pooled_scalar(
     inference_cluster: Optional[str] = None,
     small_sample_correction: str = "cr1",
     absorb_columns: Optional[List[str]] = None,
+    min_cell_controls: int = 1,
 ) -> tuple[list[dict], Dict[str, pd.Series], tuple[str, ...]]:
     horizons = [int(h) for h in horizons]
     supported = set(
@@ -668,6 +669,20 @@ def _pooled_scalar(
         control_window=control_window,
     )
     if pl.empty or pl["D_local"].sum() == 0:
+        return [], {}, ()
+
+    pooled_cells = pl.groupby(time)["D_local"].agg(["sum", "count"])
+    pooled_controls = pooled_cells["count"] - pooled_cells["sum"]
+    insufficient_times = pooled_cells.index[
+        (pooled_cells["sum"] > 0) & (pooled_controls < int(min_cell_controls))
+    ].tolist()
+    if insufficient_times:
+        pl = pl.loc[~pl[time].isin(insufficient_times)].copy()
+    if (
+        pl.empty
+        or pl["D_local"].sum() == 0
+        or pl["D_local"].eq(0).sum() == 0
+    ):
         return [], {}, ()
 
     if estimand == "ra":
@@ -925,6 +940,7 @@ class _LPDIDEngine:
         fixed_composition: bool = False,
         no_composition: bool = False,
         support_policy: str = "supported_subset",
+        min_cell_controls: int = 1,
         left_censoring: str = "error",
         time_policy: str = "calendar",
         history_policy: str = "observed",
@@ -1005,6 +1021,13 @@ class _LPDIDEngine:
         self.support_policy = str(support_policy).lower()
         if self.support_policy not in {"strict", "supported_subset"}:
             raise ValueError("support_policy must be 'strict' or 'supported_subset'.")
+        if (
+            isinstance(min_cell_controls, bool)
+            or not isinstance(min_cell_controls, (int, np.integer))
+            or int(min_cell_controls) < 1
+        ):
+            raise ValueError("min_cell_controls must be a positive integer.")
+        self.min_cell_controls = int(min_cell_controls)
         self.left_censoring = str(left_censoring).lower()
         self.time_policy = str(time_policy).lower()
         self.history_policy = str(history_policy).lower()
@@ -1096,6 +1119,7 @@ class _LPDIDEngine:
         omitted_overlapping_outcome_controls: dict[int, tuple[str, ...]] = {}
         control_unit_ids: set = set()
         rank_dropped_columns: dict[str, tuple[str, ...]] = {}
+        support_diagnostics_by_h: dict[int, dict] = {}
 
         # `fixed_composition` is the legacy all-horizon option.
         # `no_composition` reproduces diff-diff: hold the sample fixed only
@@ -1134,6 +1158,14 @@ class _LPDIDEngine:
                 switch_in=self.switch_in,
                 control_window=self.control_window,
             )
+            if not local0.empty:
+                cells0 = local0.groupby(time)["D_local"].agg(["sum", "count"])
+                controls0 = cells0["count"] - cells0["sum"]
+                insufficient0 = cells0.index[
+                    (cells0["sum"] > 0)
+                    & (controls0 < self.min_cell_controls)
+                ]
+                local0 = local0.loc[~local0[time].isin(insufficient0)].copy()
             if (
                 not local0.empty
                 and local0["D_local"].sum() > 0
@@ -1197,7 +1229,24 @@ class _LPDIDEngine:
                 continue
 
             cell = local.groupby(time)["D_local"].agg(["sum", "count"])
-            unsupported_times = cell.index[(cell["sum"] > 0) & (cell["sum"] == cell["count"])].tolist()
+            cell["controls"] = cell["count"] - cell["sum"]
+            unsupported_times = cell.index[
+                (cell["sum"] > 0)
+                & (cell["controls"] < self.min_cell_controls)
+            ].tolist()
+            excluded = local[time].isin(unsupported_times)
+            support_diagnostics_by_h[int(h)] = {
+                "min_cell_controls": self.min_cell_controls,
+                "n_event_dates_before": int((cell["sum"] > 0).sum()),
+                "n_event_dates_excluded": int(len(unsupported_times)),
+                "excluded_event_dates": tuple(unsupported_times),
+                "n_event_rows_excluded": int(
+                    local.loc[excluded, "D_local"].eq(1).sum()
+                ),
+                "n_control_rows_excluded": int(
+                    local.loc[excluded, "D_local"].eq(0).sum()
+                ),
+            }
             if unsupported_times and self.support_policy == "strict":
                 rows.append(_nan_row(h))
                 psi_by_h[int(h)] = pd.Series(0.0, index=cu)
@@ -1206,6 +1255,18 @@ class _LPDIDEngine:
                 continue
             if unsupported_times:
                 local = local.loc[~local[time].isin(unsupported_times)].copy()
+            if (
+                local.empty
+                or local["D_local"].sum() == 0
+                or local["D_local"].eq(0).sum() == 0
+            ):
+                if h >= 0:
+                    empty_support_horizons.append(int(h))
+                rows.append(_nan_row(h))
+                psi_by_h[int(h)] = pd.Series(0.0, index=cu)
+                psi_by_unit_h[int(h)] = pd.Series(0.0, index=uu)
+                clusters_by_h[int(h)] = pd.Index([])
+                continue
             control_unit_ids.update(
                 local.loc[local["D_local"].eq(0), unit].tolist()
             )
@@ -1228,6 +1289,14 @@ class _LPDIDEngine:
                     switch_in=self.switch_in,
                     control_window=self.control_window,
                 )
+                if not tmp0.empty:
+                    cells0 = tmp0.groupby(time)["D_local"].agg(["sum", "count"])
+                    controls0 = cells0["count"] - cells0["sum"]
+                    insufficient0 = cells0.index[
+                        (cells0["sum"] > 0)
+                        & (controls0 < self.min_cell_controls)
+                    ]
+                    tmp0 = tmp0.loc[~tmp0[time].isin(insufficient0)].copy()
                 if not tmp0.empty:
                     tmap = (
                         pd.Series(_rw_weights(tmp0, time).values, index=tmp0[time].values)
@@ -1323,6 +1392,7 @@ class _LPDIDEngine:
                 inference_cluster=inference_cluster,
                 small_sample_correction=self.small_sample_correction,
                 absorb_columns=self.absorb_columns,
+                min_cell_controls=self.min_cell_controls,
             )
             if pooled_dropped:
                 rank_dropped_columns["ATT pooled"] = pooled_dropped
@@ -1361,6 +1431,7 @@ class _LPDIDEngine:
                     inference_cluster=inference_cluster,
                     small_sample_correction=self.small_sample_correction,
                     absorb_columns=self.absorb_columns,
+                    min_cell_controls=self.min_cell_controls,
                 )
                 if pre_dropped:
                     rank_dropped_columns["Placebo pooled"] = pre_dropped
@@ -1396,6 +1467,8 @@ class _LPDIDEngine:
             "fixed_composition": bool(self.fixed_composition),
             "no_composition": bool(self.no_composition),
             "support_policy": self.support_policy,
+            "min_cell_controls": self.min_cell_controls,
+            "support_diagnostics": support_diagnostics_by_h,
             "left_censoring": self.left_censoring,
             "time_policy": self.time_policy,
             "history_policy": self.history_policy,
@@ -1632,7 +1705,7 @@ class _LPDIDEngine:
             label += " [non-absorbing]"
 
         metadata = {
-            "package_version": "0.9.2",
+            "package_version": "0.11.1",
             "estimator_identity": (
                 "dube_2025_lpdid_ra"
                 if self.target_estimand == "ra"
@@ -1649,6 +1722,9 @@ class _LPDIDEngine:
             "estimand_weighting": "eligible_switch_in_events" if self.clean_control == "stabilized" else "treated_entries",
             "history_policy": core.get("history_policy"),
             "left_censoring": core.get("left_censoring"),
+            "support_policy": core.get("support_policy"),
+            "min_cell_controls": core.get("min_cell_controls", 1),
+            "support_diagnostics": core.get("support_diagnostics", {}),
             "pre_weighting": core.get("pre_weighting"),
             "small_sample_correction": core.get("small_sample_correction"),
             "rank_deficient_action": self.rank_deficient_action,

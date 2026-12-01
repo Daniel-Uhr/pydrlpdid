@@ -42,6 +42,7 @@ class LPDID:
         seed: Optional[int] = None,
         history_policy: str = "diff_diff",
         left_censoring: str = "keep_as_control_after_L",
+        min_cell_controls: int = 1,
         pre_aggregation="pooled",
         post_aggregation="pooled",
     ) -> None:
@@ -110,6 +111,12 @@ class LPDID:
             raise ValueError(
                 "small_sample_correction must be 'method_default', 'cr1', or 'none'."
             )
+        if (
+            isinstance(min_cell_controls, bool)
+            or not isinstance(min_cell_controls, int)
+            or min_cell_controls < 1
+        ):
+            raise ValueError("min_cell_controls must be a positive integer.")
         self.pre_window = pre_window
         self.post_window = post_window
         self.control_group = control_group
@@ -132,6 +139,7 @@ class LPDID:
         self.seed = seed
         self.history_policy = history_policy
         self.left_censoring = left_censoring
+        self.min_cell_controls = int(min_cell_controls)
         self.pre_aggregations = normalize_aggregations(
             pre_aggregation, name="pre_aggregation"
         )
@@ -294,6 +302,7 @@ class LPDID:
             max_pre=self.pre_window,
             max_post=self.post_window,
             no_composition=self.no_composition,
+            min_cell_controls=self.min_cell_controls,
             left_censoring=self.left_censoring,
             history_policy=self.history_policy,
             pre_weighting="horizon_specific",

@@ -1,6 +1,6 @@
 # Running replication files
 
-## 0.9.2 validation
+## 0.11.1 validation
 
 From the repository root, run the complete test suite:
 
@@ -8,6 +8,9 @@ From the repository root, run the complete test suite:
 $env:PYTHONPATH="src"
 python -m pytest tests -q -p no:cacheprovider
 ```
+
+FCDSB, CATT, and EfficientDRLPDID tests live in the `pyFCDSB` project.
+See [the migration guide](MIGRATION_0.11.1.md).
 
 Run a short Monte Carlo smoke test:
 

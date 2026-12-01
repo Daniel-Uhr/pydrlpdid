@@ -8,6 +8,8 @@ all rows belonging to one member receive the same fold in every horizon.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
+from numbers import Integral
 from typing import Any, Iterable, Optional
 
 import numpy as np
@@ -52,6 +54,53 @@ def assign_member_folds(
     mapping = pd.Series(folds, index=labels, dtype=int)
     frozen = tuple((label, int(fold)) for label, fold in mapping.items())
     return mapping, frozen
+
+
+def nuisance_candidates(candidates: Any, *, role: str) -> Optional[dict[str, Any]]:
+    """Validate and detach named templates for a single nuisance function."""
+    if candidates is None:
+        return None
+    if not isinstance(candidates, Mapping) or not candidates:
+        raise ValueError(f"{role} candidates must be a nonempty mapping.")
+    prediction_method = "predict_proba" if role == "propensity" else "predict"
+    for name, template in candidates.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{role} candidate names must be nonempty strings.")
+        if not callable(getattr(template, "fit", None)) or not callable(
+            getattr(template, prediction_method, None)
+        ):
+            raise TypeError(
+                f"{role} candidate {name!r} must implement fit() and {prediction_method}()."
+            )
+    return dict(candidates)
+
+
+def assign_inner_member_folds(
+    members: pd.Series,
+    treated: pd.Series,
+    n_folds: int,
+    seed: Optional[int],
+) -> tuple[pd.Series, tuple[tuple[Any, int], ...]]:
+    """Split members, balancing the presence of events across inner folds."""
+    if isinstance(n_folds, bool) or not isinstance(n_folds, Integral) or n_folds < 2:
+        raise ValueError("inner_cv_folds must be an integer of at least 2.")
+    if members.isna().any():
+        raise NuisanceConvergenceError("Inner CV has missing cluster labels.")
+    groups = treated.groupby(members, sort=False, observed=True).max()
+    if len(groups) < n_folds:
+        raise NuisanceConvergenceError(
+            f"Inner CV requires {n_folds} training clusters, with {len(groups)} available."
+        )
+    rng = np.random.default_rng(seed)
+    events = groups.to_numpy(dtype=bool)
+    order = np.concatenate((
+        rng.permutation(np.flatnonzero(events)),
+        rng.permutation(np.flatnonzero(~events)),
+    ))
+    folds = np.empty(len(groups), dtype=int)
+    folds[order] = np.arange(len(groups)) % n_folds
+    mapping = pd.Series(folds, index=groups.index, dtype=int)
+    return mapping, tuple((member, int(fold)) for member, fold in mapping.items())
 
 
 def fresh_learner(template: Any, *, role: str, fold: int) -> Any:

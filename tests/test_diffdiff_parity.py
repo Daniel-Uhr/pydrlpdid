@@ -9,6 +9,19 @@ from diff_diff import LPDiD as OracleLPDiD
 
 from pydrlpdid import LPDID
 from replication.monte_carlo_v080 import make_panel
+from pydrlpdid._panel_utils import precompute_ccs
+
+
+def _comparable_event_rows(merged, design):
+    """Rows sharing the same clean-history convention in both packages.
+
+    Since pydrlpdid 0.9.1, effect-stabilization leads use the recursive
+    CCS_mj construction in Dube et al.'s Stata application. diff-diff 3.12
+    instead uses max(L, j). Post-treatment rows remain exact oracles.
+    """
+    if design == "effect_stabilization":
+        return merged.loc[merged["horizon"].ge(0)]
+    return merged
 
 
 def test_public_api_has_one_lpdid_name():
@@ -58,14 +71,18 @@ def test_public_lpdid_matches_diffdiff_312(design, estimand):
     merged = actual.event_study.merge(
         expected.event_study, on="horizon", suffixes=("_pyd", "_oracle")
     )
+    comparable = _comparable_event_rows(merged, design)
     np.testing.assert_allclose(
-        merged["estimate"], merged["coefficient_oracle"], atol=1e-10, rtol=0
+        comparable["estimate"], comparable["coefficient_oracle"],
+        atol=1e-10, rtol=0
     )
     np.testing.assert_allclose(
-        merged["se_pyd"], merged["se_oracle"], atol=1e-10, rtol=1e-8
+        comparable["se_pyd"], comparable["se_oracle"],
+        atol=1e-10, rtol=1e-8
     )
     np.testing.assert_allclose(
-        merged["p_value_pyd"], merged["p_value_oracle"], atol=1e-10, rtol=1e-8
+        comparable["p_value_pyd"], comparable["p_value_oracle"],
+        atol=1e-10, rtol=1e-8
     )
 
     pyd_post = actual.pooled.loc[actual.pooled["window"].eq("post")].iloc[0]
@@ -75,14 +92,15 @@ def test_public_lpdid_matches_diffdiff_312(design, estimand):
     )
     assert pyd_post["se"] == pytest.approx(oracle_post["se"], rel=1e-8, abs=1e-10)
     assert actual.att == pytest.approx(pyd_post["estimate"], abs=1e-12)
-    pyd_pre = actual.pooled.loc[actual.pooled["window"].eq("pre")].iloc[0]
-    oracle_pre = expected.pooled.loc[expected.pooled["window"].eq("pre")].iloc[0]
-    assert pyd_pre["estimate"] == pytest.approx(
-        oracle_pre["coefficient"], abs=1e-10
-    )
-    assert pyd_pre["se"] == pytest.approx(
-        oracle_pre["se"], rel=1e-8, abs=1e-10
-    )
+    if design != "effect_stabilization":
+        pyd_pre = actual.pooled.loc[actual.pooled["window"].eq("pre")].iloc[0]
+        oracle_pre = expected.pooled.loc[expected.pooled["window"].eq("pre")].iloc[0]
+        assert pyd_pre["estimate"] == pytest.approx(
+            oracle_pre["coefficient"], abs=1e-10
+        )
+        assert pyd_pre["se"] == pytest.approx(
+            oracle_pre["se"], rel=1e-8, abs=1e-10
+        )
 
 
 def test_public_lpdid_exposes_literature_result_names():
@@ -139,6 +157,26 @@ def test_public_lpdid_pmd_matches_diffdiff_with_missing_outcomes(pmd):
     )
 
 
+def test_effect_stabilization_leads_use_recursive_stata_history():
+    """The h=-2 clean history spans L+2-1 periods, not max(L, 2)."""
+    import pandas as pd
+
+    panel = pd.DataFrame(
+        {
+            "id": [1, 1, 1, 1, 1],
+            "time": [0, 1, 2, 3, 4],
+            # At time 4, the only transition is lag three. It is excluded by
+            # recursive CCS_m2 (L=2 => three lags) and admitted by max(L,2).
+            "D_treat": [0.0, 1.0, 0.0, 0.0, 0.0],
+        }
+    )
+    panel.attrs["_history_policy"] = "diff_diff"
+    clean = precompute_ccs(
+        panel, unit="id", effect_stabilization=2, max_pre=2, max_post=0
+    )
+    assert clean.loc[clean["time"].eq(4), "CCS_m2"].item() == 0
+
+
 @pytest.mark.parametrize("design", ["absorbing", "first_entry", "effect_stabilization"])
 @pytest.mark.parametrize("estimand", ["vw", "rw", "ra"])
 def test_public_lpdid_no_composition_matches_diffdiff(design, estimand):
@@ -184,11 +222,14 @@ def test_public_lpdid_no_composition_matches_diffdiff(design, estimand):
     merged = actual.event_study.merge(
         expected.event_study, on="horizon", suffixes=("_pyd", "_oracle")
     ).dropna(subset=["estimate", "coefficient_oracle"])
+    comparable = _comparable_event_rows(merged, design)
     np.testing.assert_allclose(
-        merged["estimate"], merged["coefficient_oracle"], atol=1e-10, rtol=0
+        comparable["estimate"], comparable["coefficient_oracle"],
+        atol=1e-10, rtol=0
     )
     np.testing.assert_allclose(
-        merged["se_pyd"], merged["se_oracle"], atol=1e-10, rtol=1e-8
+        comparable["se_pyd"], comparable["se_oracle"],
+        atol=1e-10, rtol=1e-8
     )
 
     pyd_post = actual.pooled.loc[actual.pooled["window"].eq("post")].iloc[0]
@@ -199,14 +240,15 @@ def test_public_lpdid_no_composition_matches_diffdiff(design, estimand):
     assert pyd_post["se"] == pytest.approx(
         oracle_post["se"], rel=1e-8, abs=1e-10
     )
-    pyd_pre = actual.pooled.loc[actual.pooled["window"].eq("pre")].iloc[0]
-    oracle_pre = expected.pooled.loc[expected.pooled["window"].eq("pre")].iloc[0]
-    assert pyd_pre["estimate"] == pytest.approx(
-        oracle_pre["coefficient"], abs=1e-10
-    )
-    assert pyd_pre["se"] == pytest.approx(
-        oracle_pre["se"], rel=1e-8, abs=1e-10
-    )
+    if design != "effect_stabilization":
+        pyd_pre = actual.pooled.loc[actual.pooled["window"].eq("pre")].iloc[0]
+        oracle_pre = expected.pooled.loc[expected.pooled["window"].eq("pre")].iloc[0]
+        assert pyd_pre["estimate"] == pytest.approx(
+            oracle_pre["coefficient"], abs=1e-10
+        )
+        assert pyd_pre["se"] == pytest.approx(
+            oracle_pre["se"], rel=1e-8, abs=1e-10
+        )
 
 
 @pytest.mark.parametrize(

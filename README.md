@@ -1,23 +1,27 @@
-# pydrlpdid 0.9.2
+# pydrlpdid 0.11.1
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
 API contains RA, IPW, IPT, DR-IPW, and DR-IPT estimators on one common
-horizon-specific comparison stack, plus approximate-balancing, augmented
-approximate-balancing, and cluster-cross-fitted orthogonal-score extensions.
+horizon-specific comparison stack, plus approximate balancing, augmented
+approximate balancing, and cluster-cross-fitted orthogonal scores.
+
+`pyFCDSB` provides fixed-composition bounds, conditional effects, and the
+`EfficientDRLPDID` path-system estimator. See the
+[0.11.1 migration guide](MIGRATION_0.11.1.md).
 
 ## Install
 
-Install the current stable version directly from GitHub:
+To install this version from GitHub:
 
 ```bash
-python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git"
+python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.1"
 ```
 
 On Windows, `py -3.10` can be used to select Python 3.10 explicitly:
 
 ```powershell
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.1"
 ```
 
 Alternatively, clone the project and install it from the repository folder:
@@ -280,7 +284,7 @@ replication of pre-rc6 notebooks.
 - `ipw`: logit inverse-probability weighting;
 - `ipt`: inverse-probability tilting;
 - `dr-ipw`: logit-based doubly robust estimation;
-- `dr-ipt`: IPT/WLS doubly robust estimation;
+- `dr-ipt`: doubly robust estimation with exact IPT weights;
 - `ab-ipt`: regularized approximate inverse-probability tilting;
 - `dr-ab-ipt`: outcome-regression-augmented approximate tilting;
 - `dr-crossfit`: cross-fitted doubly robust score with explicit
@@ -289,8 +293,8 @@ replication of pre-rc6 notebooks.
 For a logistic basis, `ipt` is the exact CBPS-DiD estimator of
 [Li and Matsushita (2025)](https://arxiv.org/abs/2508.02097) applied to each
 supported local horizon. It should not be counted as a separate estimator from
-CBPS-DiD in benchmark tables. Exact `dr-ipt` uses their odds-weighted auxiliary
-outcome regression; when the outcome basis is nested in the balancing basis,
+CBPS-DiD in benchmark tables. Exact `dr-ipt` uses an odds-weighted auxiliary outcome regression by default.
+When the outcome basis is nested in the balancing basis,
 `ipt` and `dr-ipt` are point-identical and share the same uncorrected influence
 function. An independent published-formula oracle is included in
 `tests/test_li_matsushita_cbps_oracle.py`.
@@ -304,15 +308,28 @@ binary `reweight` option. `dr-ipw` and `dr-ipt` carry the package's classical
 parametric double-robustness claim without additional penalty-rate conditions.
 RA, IPW, and IPT are single-model components and benchmarks.
 
+For `dr-ipt` and `dr-ab-ipt`, the constructor option `outcome_regression="wls"`
+is the default. It fits the outcome regression on eligible controls using the
+same odds as the ATT score. With `dr-ipt` these are the exact IPT odds, and with
+`dr-ab-ipt` they are the fitted approximate odds for that horizon. Set
+`outcome_regression="ols"` to fit an unweighted control regression while keeping
+the same ATT score weights. This setting also reproduces the outcome-regression
+convention of `dr-ab-ipt` in 0.11.0. Inference uses the moments of the chosen
+regression and accounts for estimated odds in the WLS regression. For either
+DR-AB-IPT regression choice it also propagates the empirical covariate
+variances used in the penalty. Explicit OLS preserves the 0.11.0 point
+estimates, while its updated standard errors can differ.
+
 The two approximate-balancing methods require exactly one declared penalty
 rule. `balance_penalty=lambda` is fixed: it stabilizes the weights and
 `dr-ab-ipt` retains the outcome-regression route, but the propensity route is
 not claimed. The theoretically certified alternative is
 `balance_penalty_rate=(c,a)`, which sets `lambda_h=c*G_h**(-a)` using the
-number of independent inference clusters in the local horizon. Version 0.9.0
-requires `c>0` and `a>0.5`; under the documented fixed-dimensional, overlap,
-and log-linear-odds assumptions this restores the propensity route and
-first-order equivalence to exact DR-IPT. Neither finite-sample MSE dominance
+number of independent inference clusters in the local horizon. The rule
+requires `c>0` and `a>0.5`. Under the documented fixed-dimensional, overlap,
+and log-linear-odds assumptions, it restores the propensity route and
+first-order equivalence to exact DR-IPT with the same outcome-regression
+procedure. Neither finite-sample MSE dominance
 nor an optimal `c` is claimed. Both rules are scale invariant, penalize only
 covariate slopes, and preserve exact intercept and calendar margins.
 
@@ -327,6 +344,7 @@ approximate = DRLPDID(
 
 augmented = DRLPDID(
     estimation_method="dr-ab-ipt",
+    outcome_regression="wls",  # default; use "ols" for an unweighted outcome regression
     pre_window=5,
     post_window=25,
     balance_penalty_rate=(1.0, 0.75),  # lambda_h=G_h^(-3/4)
@@ -419,6 +437,50 @@ valid allocation keeps both local classes and every held-out calendar level in
 each relevant training complement. If no allocation satisfies this condition,
 reduce the fold count, simplify the time basis, or report the horizon as
 unsupported rather than searching for a favorable estimate.
+
+### Grouped nested validation for DR-CrossFit
+
+To tune a nuisance inside the package, supply a named mapping in
+`ps_candidates` or `or_candidates` in place of its fixed learner. Each outer
+training complement gets its own inner cross-validation by physical unit or
+the declared inference cluster. Calendar effects, rank selection and learner
+preprocessing are fitted separately inside each inner training split.
+Propensity candidates are scored by log loss. Outcome candidates are scored by
+mean squared prediction error among controls. The winner for each role is
+refitted on the corresponding outer training complement. Candidate settings
+must be specified independently of the outer held-out predictions.
+
+```python
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from pydrlpdid import DRLPDID
+from pydrlpdid.learners import make_ridge_logit
+
+result = DRLPDID(
+    estimation_method="dr-crossfit",
+    cross_fit_folds=3,
+    cross_fit_seed=77,
+    inner_cv_folds=2,
+    ps_candidates={"logit_01": make_ridge_logit(seed=77, C=0.1),
+                   "logit_1": make_ridge_logit(seed=77, C=1.0)},
+    or_candidates={"ridge_3": make_pipeline(StandardScaler(), Ridge(alpha=3)),
+                   "ridge_30": make_pipeline(StandardScaler(), Ridge(alpha=30))},
+).fit(df, outcome="y", unit="id", time="year", treatment="treated",
+      covariates=["x1", "x2"], ylags=4)
+```
+
+`result.metadata["nuisance_diagnostics"][h]["cross_fit_inner_cv_by_fold"]`
+records choices, losses and validation support for horizon `h`. The grouped
+procedure targets retrospective comparisons at observed dates, including
+staggered adoption. A chronological forecast exercise needs time-ordered
+splits based on the last date used by each horizon-specific outcome and by
+its features. It also needs a calendar representation that can predict dates
+absent from training. Generic row-wise cross-validation inside a supplied
+learner can mix the same panel unit across inner training and validation.
+Grouped nested tuning supports `inference="cluster"` and
+`inference="multiplier"`. Paired cluster bootstrapping with tuning requires
+keeping all resampled copies of each source cluster together in the folds.
 
 For parametric `DRLPDID` methods, `inference="cluster"` is the stacked
 M-estimation sandwich. The

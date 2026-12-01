@@ -14,9 +14,15 @@ DRLPDID
     * ``'ipw'`` — logit inverse-probability weighting.
     * ``'ipt'`` — inverse-probability tilting.
     * ``'dr-ipw'`` — logit-based doubly robust estimation.
-    * ``'dr-ipt'`` — improved IPT--WLS doubly robust estimation (default).
+    * ``'dr-ipt'`` — doubly robust estimation with exact tilting (default method).
+    * ``'ab-ipt'`` — regularized approximate inverse-probability tilting.
+    * ``'dr-ab-ipt'`` — doubly robust approximation with penalized tilting.
     * ``'dr-crossfit'`` — cross-fitted orthogonal DR score with explicit
       user-supplied nuisance learners.
+
+    The two doubly robust tilting methods default to a weighted outcome
+    regression with their own odds. Set ``outcome_regression="ols"`` to use
+    an unweighted regression on eligible controls.
 
     Inference is influence-function based, with a multiplier bootstrap for
     simultaneous event-study bands; clustering is at the unit level.
@@ -60,7 +66,7 @@ from ._errors import (DRLPDIDError, PanelValidationError, TreatmentValidationErr
                       SupportError, NuisanceConvergenceError, JacobianError,
                       InferenceError, ExperimentalFeatureError)
 
-__version__ = "0.9.2"
+__version__ = "0.11.1"
 
 __all__ = [
     "DRLPDID",

@@ -1,9 +1,11 @@
+import importlib.util
 import inspect
 import unittest
 
 import numpy as np
 import pandas as pd
 
+import pydrlpdid
 from pydrlpdid import DRLPDID, LPDID, __version__
 from pydrlpdid._errors import JacobianError
 from pydrlpdid._inference import stacked_influence
@@ -53,8 +55,13 @@ def switching_panel():
 
 
 class FormalAPITests(unittest.TestCase):
+    def test_efficient_estimators_are_not_part_of_core_api(self):
+        self.assertFalse(hasattr(pydrlpdid, "EfficientDRLPDID"))
+        self.assertFalse(hasattr(pydrlpdid, "EfficientDRLPDIDResults"))
+        self.assertIsNone(importlib.util.find_spec("pydrlpdid.efficient_drlpdid"))
+
     def test_version_and_constructor_are_narrow(self):
-        self.assertEqual(__version__, "0.9.2")
+        self.assertEqual(__version__, "0.11.1")
         parameters = set(inspect.signature(DRLPDID).parameters)
         self.assertEqual(
             parameters,
@@ -85,10 +92,14 @@ class FormalAPITests(unittest.TestCase):
                 "horizon_failure_policy",
                 "balance_penalty",
                 "balance_penalty_rate",
+                "outcome_regression",
                 "cross_fit_folds",
                 "cross_fit_seed",
                 "ps_learner",
                 "or_learner",
+                "ps_candidates",
+                "or_candidates",
+                "inner_cv_folds",
                 "pscore_trim",
                 "small_sample_correction",
                 "inference",

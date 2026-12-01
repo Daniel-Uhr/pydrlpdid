@@ -1,11 +1,14 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 from scipy.special import expit
 
 from pydrlpdid import DRLPDID
+from pydrlpdid import drlpdid
 from pydrlpdid.drlpdid import _compute_dr_crossfit
+from pydrlpdid._errors import NuisanceConvergenceError
 
 
 class MeanClassifier:
@@ -28,6 +31,17 @@ class MeanRegressor:
 
     def predict(self, X):
         return np.full(len(X), self.mean_, dtype=float)
+
+
+class FixedRegressor:
+    def __init__(self, prediction):
+        self.prediction = prediction
+
+    def fit(self, X, y):
+        return self
+
+    def predict(self, X):
+        return np.full(len(X), self.prediction, dtype=float)
 
 
 class SimpleLogit:
@@ -271,6 +285,128 @@ class CrossFitScoreTests(unittest.TestCase):
                 cross_fit_seed=1,
                 pscore_trim=0.5,
             )
+
+
+class NestedCrossFitTests(unittest.TestCase):
+    def test_candidate_selection_uses_only_outer_training_clusters(self):
+        local = pd.DataFrame(
+            [(cluster, year, treated, 0.0, cluster % 3)
+             for cluster in range(12) for year in (1, 2) for treated in (0, 1)],
+            columns=["cluster", "year", "D_local", "outcome_local", "fold"],
+        )
+        options = dict(
+            fold_column="fold", n_folds=3, ps_learner=MeanClassifier(), or_learner=None,
+            or_candidates={"zero": FixedRegressor(0.0), "large": FixedRegressor(100.0)},
+            inner_cv_folds=2, inner_cv_seed=71, pscore_trim=None, compute_influence=True,
+        )
+        held_out = set(local.loc[local.fold.eq(0), "cluster"])
+        with patch.object(drlpdid, "_crossfit_design", wraps=drlpdid._crossfit_design) as design:
+            original = _compute_dr_crossfit(local, "cluster", "year", [], [], **options)
+            changed = local.assign(outcome_local=np.where(local.fold.eq(0), 300.0, 0.0))
+            perturbed = _compute_dr_crossfit(changed, "cluster", "year", [], [], **options)
+
+        self.assertGreater(len(design.call_args_list), 12)
+        for call in design.call_args_list:
+            train, validation = call.args[:2]
+            self.assertTrue(set(train.cluster).isdisjoint(validation.cluster))
+
+        by_fold = "cross_fit_inner_cv_by_fold"
+        a = original[by_fold]["outcome"]
+        b = perturbed[by_fold]["outcome"]
+        self.assertEqual(a[0]["selected"], "zero")
+        self.assertEqual(b[0]["selected"], "zero")
+        self.assertEqual(a[0]["losses"], b[0]["losses"])
+        self.assertEqual(b[1]["selected"], "large")
+        self.assertTrue(held_out.isdisjoint(dict(b[0]["fold_assignment"])))
+        self.assertEqual(set(dict(b[0]["fold_assignment"])), set(local.cluster) - held_out)
+
+    def test_public_single_candidate_matches_fixed_learners(self):
+        data = absorbing_panel(n_per_group=25)
+        common = dict(estimation_method="dr-crossfit", horizons=(-1, 1), cluster="state",
+                      cross_fit_folds=3, cross_fit_seed=419, inference="cluster")
+        fit_args = dict(outcome="y", unit="id", time="time", first_treat="g", covariates=["x"])
+        fixed = DRLPDID(ps_learner=MeanClassifier(), or_learner=MeanRegressor(), **common).fit(data, **fit_args)
+        nested = DRLPDID(ps_candidates={"mean": MeanClassifier()}, or_candidates={"mean": MeanRegressor()},
+                         inner_cv_folds=2, **common).fit(data, **fit_args)
+        pd.testing.assert_frame_equal(nested.event_study, fixed.event_study)
+        self.assertEqual(nested.metadata["cross_fit_fold_assignment"], fixed.metadata["cross_fit_fold_assignment"])
+        for diagnostics in nested.metadata["nuisance_diagnostics"].values():
+            by_role = diagnostics["cross_fit_inner_cv_by_fold"]
+            for role in ("propensity", "outcome"):
+                self.assertEqual(len(by_role[role]), 3)
+                self.assertTrue(all(fold["selected"] == "mean" for fold in by_role[role].values()))
+
+    def test_nested_propensity_fails_with_only_one_treated_cluster(self):
+        train = pd.DataFrame({"cluster": range(8), "year": 1, "D_local": [1, 0, 0, 0, 0, 0, 0, 0]})
+        with self.assertRaises(NuisanceConvergenceError):
+            drlpdid._select_crossfit_candidate(
+                train, unit="cluster", time="year", controls=[], candidates={"mean": MeanClassifier()},
+                n_folds=2, seed=91, role="propensity",
+            )
+
+    def test_inner_outcome_validation_counts_only_controls_in_supported_years(self):
+        train = pd.DataFrame(
+            [(cluster, year, treated, 100.0 if treated else 0.0)
+             for cluster in range(12) for year in (1, 2) for treated in (0, 1)]
+            + [(0, 3, 0, 500.0)],
+            columns=["cluster", "year", "D_local", "outcome_local"],
+        )
+        _, audit = drlpdid._select_crossfit_candidate(
+            train, unit="cluster", time="year", controls=[],
+            candidates={"zero": FixedRegressor(0.0), "large": FixedRegressor(100.0)},
+            n_folds=2, seed=71, role="outcome",
+        )
+        self.assertEqual(audit["available_validation_rows"], 25)
+        self.assertEqual(audit["scored_rows"], 24)
+        self.assertEqual(audit["losses"]["zero"], 0.0)
+        self.assertEqual(audit["selected"], "zero")
+
+    def test_tuned_outcome_fails_without_same_year_training_controls(self):
+        local = pd.DataFrame(
+            [(cluster, year, treated, 0.0, cluster % 3)
+             for cluster in range(12) for year in (1, 2) for treated in (0, 1)]
+            + [(0, 3, 0, 0.0, 0), (0, 3, 1, 0.0, 0), (1, 3, 1, 0.0, 1)],
+            columns=["cluster", "year", "D_local", "outcome_local", "fold"],
+        )
+        with self.assertRaisesRegex(NuisanceConvergenceError, "controls in the same training calendar year"):
+            _compute_dr_crossfit(
+                local, "cluster", "year", [], [], fold_column="fold", n_folds=3,
+                ps_learner=MeanClassifier(), or_learner=None, or_candidates={"mean": MeanRegressor()},
+                inner_cv_folds=2, inner_cv_seed=71, pscore_trim=None, compute_influence=True,
+            )
+
+    def test_nested_cv_rejects_paired_cluster_bootstrap(self):
+        with self.assertRaisesRegex(ValueError, "copies of a resampled source cluster"):
+            DRLPDID(estimation_method="dr-crossfit", ps_learner=MeanClassifier(),
+                    or_candidates={"mean": MeanRegressor()}, cross_fit_seed=71,
+                    inference="cluster_bootstrap")
+
+    def test_public_nested_cv_handles_sustained_reentries(self):
+        paths = (
+            (0, 0, 1, 1, 0, 0, 1, 1, 0),
+            (0, 0, 0, 1, 1, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0, 0, 0, 0),
+        )
+        data = pd.DataFrame(
+            [(3 * state + j, state, time, d, 0.2 * state + 0.3 * time + d)
+             for state in range(12) for j, path in enumerate(paths) for time, d in enumerate(path)],
+            columns=["id", "state", "time", "d", "y"],
+        )
+        result = DRLPDID(
+            estimation_method="dr-crossfit", design="switching", stabilization_window=1,
+            switch_in="sustained", control_window="horizon", control_pool="untreated_only",
+            horizons=(-1, 1), cluster="state", cross_fit_folds=3, cross_fit_seed=419,
+            ps_learner=MeanClassifier(), or_candidates={"mean": MeanRegressor()}, inner_cv_folds=2,
+            inference="cluster",
+        ).fit(data, outcome="y", unit="id", time="time", treatment="d")
+        estimated = result.event_study.query("horizon_status == 'estimated'")
+        self.assertEqual(estimated["horizon"].tolist(), [0, 1])
+        self.assertTrue(np.isfinite(estimated[["estimate", "se"]]).all().all())
+        self.assertGreater(estimated["n_event_rows"].min(), 24)
+        for diagnostics in result.metadata["nuisance_diagnostics"].values():
+            roles = diagnostics["cross_fit_inner_cv_by_fold"]
+            self.assertEqual(roles["propensity"], {})
+            self.assertEqual(len(roles["outcome"]), 3)
 
 
 if __name__ == "__main__":

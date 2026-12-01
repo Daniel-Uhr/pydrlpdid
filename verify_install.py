@@ -1,4 +1,4 @@
-"""Minimal post-installation check for pydrlpdid 0.9.2."""
+"""Minimal post-installation check for pydrlpdid 0.11.1."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 import pydrlpdid
 from pydrlpdid import DRLPDID, LPDID
 
-EXPECTED_VERSION = "0.9.2"
+EXPECTED_VERSION = "0.11.1"
 
 
 def main() -> int:
@@ -18,6 +18,9 @@ def main() -> int:
     print(f"LPDID: {LPDID.__module__}.{LPDID.__name__}")
     if version != EXPECTED_VERSION:
         print(f"ERROR: expected version {EXPECTED_VERSION}", file=sys.stderr)
+        return 1
+    if any(hasattr(pydrlpdid, name) for name in ("EfficientDRLPDID", "EfficientDRLPDIDResults")):
+        print("ERROR: efficient path-system classes belong to pyfcdsb.", file=sys.stderr)
         return 1
     print("Installation check passed.")
     return 0

@@ -486,6 +486,9 @@ class EventStudyResults:
             lines.append(
                 f"Clean-history length L:   {str(self.effect_stabilization):>24}"
             )
+        outcome_regression = self.metadata.get("outcome_regression")
+        if outcome_regression:
+            lines.append(f"Outcome regression:       {outcome_regression.upper():>24}")
         lines.append(f"Inference:                {self.inference:>24}")
         correction = self.metadata.get("small_sample_correction")
         if correction:

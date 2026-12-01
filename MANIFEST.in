@@ -1,4 +1,6 @@
 include FORMAL_SPEC_0.9.0.md
 include CHANGELOG.md
 include CITATION.cff
+include MIGRATION_0.11.0.md
+include MIGRATION_0.11.1.md
 recursive-include theory *.md

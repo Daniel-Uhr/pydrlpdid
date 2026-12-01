@@ -24,6 +24,7 @@ Graham, B. S., Pinto, C. C., & Egel, D. (2012).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Dict, List, Optional, Tuple, Union
 import warnings
 
@@ -59,10 +60,12 @@ from ._results import (
 )
 from ._aggregation import horizon_aggregate, normalize_aggregations
 from ._crossfit import (
+    assign_inner_member_folds,
     assign_member_folds,
     classifier_probability,
     fresh_learner,
     learner_parameters,
+    nuisance_candidates,
     regression_prediction,
 )
 
@@ -857,11 +860,7 @@ def _fit_or_wls_controls(
     add_time_fe: bool = True,
     time_varying_slopes: bool = False,
 ) -> tuple:
-    """IPT-weighted least-squares outcome regression on clean-control observations.
-
-    Used by the ``'ipt'`` and ``'dr-ipt'`` estimators to match the weighted
-    covariate distribution of the treated group (Sant'Anna--Zhao improved logic).
-    """
+    """Fit the clean-control outcome regression with the supplied tilting odds."""
     return _outcome_design(
         local_sample,
         time,
@@ -1301,13 +1300,13 @@ def _compute_dr_improved(
     or_time_varying_slopes: bool = False,
     balance_penalty: float = 0.0,
     panel_unit: Optional[str] = None,
+    outcome_regression: str = "wls",
 ) -> dict:
     """Exact or approximate-tilting augmented ATT-h estimator.
 
-    The improved specification uses inverse probability tilting (IPT) for the
-    local propensity score and IPT-weighted least squares for the clean-control
-    untreated-outcome regression. This is the only improved DR specification
-    exposed by the package.  A positive ``balance_penalty`` replaces exact
+    The default clean-control regression weights observations by the same
+    fitted tilting odds as the ATT score. OLS is also available. A positive
+    ``balance_penalty`` replaces exact
     covariate balance with scale-invariant ridge-regularized approximate
     balance; intercept and calendar margins remain exact.  The resulting
     estimator is outcome-regression robust for fixed positive regularization,
@@ -1345,12 +1344,9 @@ def _compute_dr_improved(
     gamma_hat = np.asarray(fit_ps.params, dtype=float)
     odds = _safe_exp(X @ gamma_hat)
 
-    # Second nuisance. Exact DR-IPT keeps the Sant'Anna--Zhao IPT-weighted
-    # regression. The approximate-balancing augmentation uses the ordinary
-    # clean-control regression: reusing potentially extreme approximate
-    # weights in both nuisance fits can magnify weak-overlap instability and
-    # is not needed for the outcome-regression route to consistency.
-    if balance_penalty > 0.0:
+    # Use the already fitted odds for both the WLS regression and the ATT score.
+    weighted_or = outcome_regression == "wls"
+    if not weighted_or:
         fit_or, m0_hat = _fit_or_ols_controls(
             local_sample,
             time,
@@ -1459,6 +1455,7 @@ def _compute_dr_improved(
         "ipt_dropped_columns": tuple(fit_ps.dropped_columns),
         "or_retained_columns": tuple(fit_or.column_names),
         "or_dropped_columns": tuple(fit_or.dropped_columns),
+        "or_regression": outcome_regression,
         **_overlap_diagnostics(d, e_hat, odds),
     }
     n_params = int(len(beta_hat) + len(gamma_hat) + 2)
@@ -1473,29 +1470,28 @@ def _compute_dr_improved(
         }
 
     theta_hat = np.concatenate([beta_hat, gamma_hat, np.array([mu1_hat, mu0_hat])])
+    if balance_penalty > 0.0:
+        penalty_diagonal = np.asarray(fit_ps.penalty_diagonal, dtype=float)
+        centered_square = (X - X.mean(axis=0)) ** 2
+        # Preserve the fitted moment while carrying the influence of the
+        # empirical variance on the penalized covariate columns.
+        penalty_rows = penalty_diagonal + (
+            centered_square - centered_square.mean(axis=0)
+        ) * (penalty_diagonal > 0.0)
 
     def moments_obs(theta):
         pb, pg = z_all.shape[1], X.shape[1]
         beta, gamma = theta[:pb], theta[pb:pb + pg]
         mu1, mu0 = theta[pb + pg], theta[pb + pg + 1]
-        xg = _clip_linear_index(X @ gamma)
         resid_theta = y - z_all @ beta
-
-        # Outcome-regression score on clean controls. Exact DR-IPT uses the
-        # tilting weights; approximate augmentation deliberately does not.
-        ipt_odds_score = _safe_exp(xg)
-        odds_theta = ipt_odds_score
-        or_weight = odds_theta if balance_penalty == 0.0 else np.ones_like(d)
+        odds_theta = _safe_exp(X @ gamma)
+        or_weight = odds_theta if weighted_or else 1.0
         m_beta = (((1.0 - d) * or_weight)[:, None]) * z_all * resid_theta[:, None]
 
         # IPT propensity-score moment.
-        m_gamma = X * (d - (1.0 - d) * ipt_odds_score)[:, None]
+        m_gamma = X * (d - (1.0 - d) * odds_theta)[:, None]
         if balance_penalty > 0.0:
-            m_gamma = m_gamma - (
-                balance_penalty
-                * np.asarray(fit_ps.penalty_diagonal, dtype=float)
-                * gamma
-            )[None, :]
+            m_gamma = m_gamma - balance_penalty * penalty_rows * gamma
         m_mu1 = (d * (resid_theta - mu1))[:, None]
         m_mu0 = ((1.0 - d) * odds_theta * (resid_theta - mu0))[:, None]
         return np.column_stack([m_beta, m_gamma, m_mu1, m_mu0])
@@ -1586,6 +1582,120 @@ def _crossfit_design(
     )
 
 
+def _select_crossfit_candidate(
+    training_sample: pd.DataFrame,
+    *,
+    unit: str,
+    time: str,
+    controls: List[str],
+    candidates,
+    n_folds: int,
+    seed: Optional[int],
+    role: str,
+    time_varying_slopes: bool = False,
+    pscore_trim: Optional[float] = None,
+) -> tuple:
+    """Tune one nuisance using only rows from the outer training complement."""
+    if role not in {"propensity", "outcome"}:
+        raise ValueError("Nested cross-fit role must be 'propensity' or 'outcome'.")
+    candidates = nuisance_candidates(candidates, role=role)
+    if candidates is None:
+        raise ValueError(f"Inner {role} CV requires named candidates.")
+    mapping, assignment = assign_inner_member_folds(
+        training_sample[unit], training_sample["D_local"], n_folds, seed
+    )
+    folds = training_sample[unit].map(mapping)
+    if folds.isna().any():
+        raise NuisanceConvergenceError(f"Inner {role} CV has missing cluster labels.")
+    response = "D_local" if role == "propensity" else "outcome_local"
+    losses = dict.fromkeys(candidates, 0.0)
+    failures = {}
+    fold_details = []
+    scored_rows = scored_events = usable = 0
+    eps = np.finfo(float).eps
+    for fold in range(n_folds):
+        train = training_sample.loc[folds.ne(fold)]
+        held = training_sample.loc[folds.eq(fold)]
+        if role == "outcome":
+            train = train.loc[train["D_local"].eq(0)]
+            held = held.loc[held["D_local"].eq(0)]
+        available = len(held)
+        # An unrestricted year effect is only estimable in represented years.
+        # Use the same evaluation rows for every candidate in the role.
+        held = held.loc[held[time].isin(train[time])]
+        support = {
+            "fold": fold,
+            "training_clusters": int(train[unit].nunique()),
+            "training_rows": len(train),
+            "training_events": int(train["D_local"].sum()),
+            "available_validation_rows": available,
+            "missing_training_year_rows": available - len(held),
+            "scored_rows": 0,
+            "scored_events": 0,
+        }
+        if train.empty or (role == "propensity" and train["D_local"].nunique() != 2):
+            fold_details.append(dict(support, status="insufficient_training_arms"))
+            continue
+        if held.empty:
+            fold_details.append(dict(support, status="no_validation_rows_on_training_dates"))
+            continue
+        y_train, features_train, features_held, _, _ = _crossfit_design(
+            train, held, response=response, time=time, controls=controls,
+            time_varying_slopes=time_varying_slopes,
+        )
+        actual = held[response].to_numpy(dtype=float)
+        n_events = int(held["D_local"].sum())
+        scored_rows += len(held)
+        scored_events += n_events
+        usable += 1
+        fold_details.append(dict(support, status="scored", scored_rows=len(held),
+                                 scored_events=n_events))
+        for name, template in candidates.items():
+            if name in failures:
+                continue
+            try:
+                model = fresh_learner(template, role=role, fold=fold)
+                model.fit(features_train, y_train)
+                if role == "propensity":
+                    predicted = classifier_probability(model, features_held, fold=fold)
+                    if pscore_trim is None and np.any(predicted >= 1.0):
+                        raise NuisanceConvergenceError("Propensity reaches one in inner CV.")
+                    bound = pscore_trim if pscore_trim is not None else eps
+                    predicted = np.clip(predicted, bound, 1.0 - bound)
+                    loss = -np.log(np.where(actual == 1.0, predicted, 1.0 - predicted)).sum()
+                else:
+                    predicted = regression_prediction(model, features_held, fold=fold)
+                    loss = np.square(actual - predicted).sum()
+                if not np.isfinite(loss):
+                    raise NuisanceConvergenceError("Inner validation loss is nonfinite.")
+                losses[name] += float(loss)
+            except Exception as exc:  # record failures of foreign learners
+                losses[name] = np.inf
+                failures[name] = f"{type(exc).__name__}: {exc}"
+    if usable < 2 or (role == "propensity" and not 0 < scored_events < scored_rows):
+        raise NuisanceConvergenceError(
+            f"Inner {role} CV lacks usable rows or treatment arms "
+            f"({usable}/{n_folds} usable folds, {scored_events} events and "
+            f"{scored_rows - scored_events} controls scored)."
+        )
+    name = min(losses, key=losses.get)
+    if not np.isfinite(losses[name]):
+        raise NuisanceConvergenceError(f"All inner {role} CV candidates failed: {failures}.")
+    audit = {
+        "selected": name,
+        "criterion": "log_loss" if role == "propensity" else "control_mse",
+        "n_usable_folds": usable,
+        "losses": {key: value / scored_rows for key, value in losses.items()},
+        "candidate_failures": failures,
+        "fold_assignment": assignment,
+        "folds": tuple(fold_details),
+        "scored_rows": scored_rows,
+        "available_validation_rows": sum(d["available_validation_rows"] for d in fold_details),
+        "scored_events": scored_events,
+    }
+    return candidates[name], audit
+
+
 def _compute_dr_crossfit(
     local_sample: pd.DataFrame,
     unit: str,
@@ -1601,6 +1711,10 @@ def _compute_dr_crossfit(
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
     panel_unit: Optional[str] = None,
+    ps_candidates=None,
+    or_candidates=None,
+    inner_cv_folds: int = 3,
+    inner_cv_seed: Optional[int] = None,
 ) -> dict:
     """Cross-fitted Chang score on one pooled local-horizon stack.
 
@@ -1630,6 +1744,8 @@ def _compute_dr_crossfit(
     ps_dropped: dict[int, Tuple[str, ...]] = {}
     or_retained: dict[int, Tuple[str, ...]] = {}
     or_dropped: dict[int, Tuple[str, ...]] = {}
+    inner_cv = {"propensity": {}, "outcome": {}}
+    or_outer_year_support = {}
 
     for fold in range(int(n_folds)):
         evaluation = folds == fold
@@ -1646,6 +1762,33 @@ def _compute_dr_crossfit(
                 "cross_fit_folds or reconsider the support specification."
             )
 
+        fold_seed = None if inner_cv_seed is None else inner_cv_seed + fold
+        ps_template = ps_learner
+        if ps_candidates is not None:
+            ps_template, inner_cv["propensity"][fold] = _select_crossfit_candidate(
+                train, unit=unit, time=time, controls=ps_controls, candidates=ps_candidates,
+                n_folds=inner_cv_folds, seed=fold_seed, role="propensity", pscore_trim=pscore_trim,
+            )
+        or_template = or_learner
+        if or_candidates is not None:
+            year_supported = held_out[time].isin(train.loc[d_train == 0.0, time])
+            outside = held_out.loc[~year_supported, "D_local"]
+            outside_events = int(outside.sum())
+            or_outer_year_support[fold] = {
+                "held_out_events_without_training_controls": outside_events,
+                "held_out_controls_without_training_controls": len(outside) - outside_events,
+            }
+            if outside_events:
+                raise NuisanceConvergenceError(
+                    f"Tuned outcome in outer fold {fold}: {outside_events} held-out "
+                    "entrants lack controls in the same training calendar year."
+                )
+            or_template, inner_cv["outcome"][fold] = _select_crossfit_candidate(
+                train, unit=unit, time=time, controls=or_controls, candidates=or_candidates,
+                n_folds=inner_cv_folds, seed=fold_seed, role="outcome",
+                time_varying_slopes=or_time_varying_slopes,
+            )
+
         _, X_ps_train, X_ps_eval, retained, dropped = _crossfit_design(
             train,
             held_out,
@@ -1654,7 +1797,7 @@ def _compute_dr_crossfit(
             controls=ps_controls,
         )
         ps_retained[fold], ps_dropped[fold] = retained, dropped
-        ps_model = fresh_learner(ps_learner, role="propensity", fold=fold)
+        ps_model = fresh_learner(ps_template, role="propensity", fold=fold)
         try:
             ps_model.fit(X_ps_train, d_train)
             p_fold = classifier_probability(ps_model, X_ps_eval, fold=fold)
@@ -1677,7 +1820,7 @@ def _compute_dr_crossfit(
             time_varying_slopes=or_time_varying_slopes,
         )
         or_retained[fold], or_dropped[fold] = retained, dropped
-        or_model = fresh_learner(or_learner, role="outcome", fold=fold)
+        or_model = fresh_learner(or_template, role="outcome", fold=fold)
         try:
             or_model.fit(
                 X_or_train_all[control_train], y_or_train[control_train]
@@ -1759,6 +1902,10 @@ def _compute_dr_crossfit(
         "cross_fit_score": "chang_panel_case_1",
         "cross_fit_normalization": "eligible_event_rows",
     }
+    if ps_candidates is not None or or_candidates is not None:
+        diagnostics["cross_fit_inner_cv_by_fold"] = inner_cv
+    if or_candidates is not None:
+        diagnostics["or_outer_year_support_by_fold"] = or_outer_year_support
     result = {
         "estimate": estimate,
         "se": se_from_influence(psi.to_numpy()) if compute_influence else np.nan,
@@ -1784,8 +1931,12 @@ class DRLPDID:
     ``'dr-ipw'``, ``'dr-ipt'``, ``'ab-ipt'``, ``'dr-ab-ipt'``, or
     ``'dr-crossfit'`` on one common horizon-specific stack.  Approximate
     balance requires either an explicit positive ``balance_penalty`` or a
-    certified deterministic ``balance_penalty_rate``; cross-fitting requires
-    explicit propensity and outcome learner templates.
+    certified deterministic ``balance_penalty_rate``. The ``'dr-ipt'`` and
+    ``'dr-ab-ipt'`` methods default to ``outcome_regression='wls'`` with
+    their own fitted odds. Pass ``outcome_regression='ols'`` for an
+    unweighted clean-control regression. Cross-fitting accepts
+    one learner template or a named set of candidates per nuisance. The
+    candidates are compared by grouped inner CV inside each outer fit.
     ``pre_window`` and ``post_window`` follow the public ``diff-diff`` LP-DiD
     convention and default to 2 and 0. Passing both as ``None`` evaluates the
     largest data-supported event-time grid. ``horizons=(min_h, max_h)``
@@ -1831,10 +1982,14 @@ class DRLPDID:
         horizon_failure_policy: str = "error",
         balance_penalty: Optional[float] = None,
         balance_penalty_rate: Optional[Tuple[float, float]] = None,
+        outcome_regression: Optional[str] = None,
         cross_fit_folds: int = 5,
         cross_fit_seed: Optional[int] = None,
         ps_learner=None,
         or_learner=None,
+        ps_candidates=None,
+        or_candidates=None,
+        inner_cv_folds: int = 3,
         pscore_trim: Optional[float] = None,
         pre_aggregation=None,
         post_aggregation=None,
@@ -1871,6 +2026,15 @@ class DRLPDID:
             )
         self.estimation_method = em
         self._family, self._ps_method = methods[em]
+        self.outcome_regression = None
+        if em in {"dr-ipt", "dr-ab-ipt"}:
+            self.outcome_regression = (
+                "wls" if outcome_regression is None else str(outcome_regression).strip().lower()
+            )
+            if self.outcome_regression not in {"wls", "ols"}:
+                raise ValueError("outcome_regression must be 'wls' or 'ols'.")
+        elif outcome_regression is not None:
+            raise ValueError("outcome_regression is only available for 'dr-ipt' and 'dr-ab-ipt'.")
         approximate_method = self._ps_method == "approximate"
         if approximate_method:
             if balance_penalty is None and balance_penalty_rate is None:
@@ -1936,12 +2100,28 @@ class DRLPDID:
             self.balance_penalty = 0.0
             self.balance_penalty_rate = None
         crossfit_method = self._family == "crossfit"
+        self.ps_candidates = None
+        self.or_candidates = None
+        self.inner_cv_folds = None
         if crossfit_method:
-            if ps_learner is None or or_learner is None:
+            if (ps_learner is None and ps_candidates is None) or (or_learner is None and or_candidates is None):
                 raise ValueError(
                     "estimation_method='dr-crossfit' requires explicit "
-                    "ps_learner and or_learner templates."
+                    "ps_learner and or_learner templates or candidate mappings "
+                    "for the corresponding nuisance."
                 )
+            if ps_learner is not None and ps_candidates is not None:
+                raise ValueError("Specify exactly one of ps_learner and ps_candidates.")
+            if or_learner is not None and or_candidates is not None:
+                raise ValueError("Specify exactly one of or_learner and or_candidates.")
+            self.ps_candidates = nuisance_candidates(ps_candidates, role="propensity")
+            self.or_candidates = nuisance_candidates(or_candidates, role="outcome")
+            if isinstance(inner_cv_folds, bool) or not isinstance(inner_cv_folds, Integral) or inner_cv_folds < 2:
+                raise ValueError("inner_cv_folds must be an integer of at least 2.")
+            if self.ps_candidates is not None or self.or_candidates is not None:
+                self.inner_cv_folds = int(inner_cv_folds)
+            elif inner_cv_folds != 3:
+                raise ValueError("inner_cv_folds is only defined when using candidate mappings.")
             if isinstance(cross_fit_folds, bool) or int(cross_fit_folds) != cross_fit_folds:
                 raise ValueError("cross_fit_folds must be an integer of at least 2.")
             self.cross_fit_folds = int(cross_fit_folds)
@@ -1970,6 +2150,11 @@ class DRLPDID:
             if ps_learner is not None or or_learner is not None or pscore_trim is not None:
                 raise ValueError(
                     "ps_learner, or_learner, and pscore_trim are only defined "
+                    "for estimation_method='dr-crossfit'."
+                )
+            if ps_candidates is not None or or_candidates is not None or inner_cv_folds != 3:
+                raise ValueError(
+                    "ps_candidates, or_candidates, and inner_cv_folds are only defined "
                     "for estimation_method='dr-crossfit'."
                 )
             if cross_fit_folds != 5 or cross_fit_seed is not None:
@@ -2247,8 +2432,14 @@ class DRLPDID:
                 "'cluster_bootstrap'."
             )
         if self.inference == "cluster_bootstrap":
+            if self.inner_cv_folds is not None:
+                raise ValueError(
+                    "Nested cross-fitting with candidate tuning requires inference='cluster' "
+                    "or 'multiplier'. In the paired cluster_bootstrap, copies of a resampled "
+                    "source cluster can enter different folds."
+                )
             warnings.warn(
-                "cluster_bootstrap is experimental in pydrlpdid 0.9.2. "
+                "cluster_bootstrap is experimental in pydrlpdid. "
                 "Use at least 999 replications for reported results and "
                 "inspect bootstrap success diagnostics.",
                 UserWarning,
@@ -2444,6 +2635,10 @@ class DRLPDID:
                 compute_influence=compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 panel_unit=panel_unit,
+                ps_candidates=self.ps_candidates,
+                or_candidates=self.or_candidates,
+                inner_cv_folds=self.inner_cv_folds or 3,
+                inner_cv_seed=self.cross_fit_seed,
             )
         elif self._ps_method == "generic":
             result = _compute_dr_generic(
@@ -2473,6 +2668,7 @@ class DRLPDID:
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 balance_penalty=balance_penalty,
                 panel_unit=panel_unit,
+                outcome_regression=self.outcome_regression,
             )
 
         if self._ps_method == "approximate":
@@ -3087,7 +3283,7 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.9.2",
+            "package_version": "0.11.1",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3101,6 +3297,7 @@ class DRLPDID:
             }[self.estimation_method],
             "design": self.design,
             "estimation_method": self.estimation_method,
+            "outcome_regression": self.outcome_regression,
             "balance_penalty": (
                 self.balance_penalty
                 if (
@@ -3141,17 +3338,24 @@ class DRLPDID:
             ),
             "cross_fit_fold_counts": cross_fit_fold_counts,
             "cross_fit_fold_assignment": cross_fit_assignment,
+            "inner_cv_folds": self.inner_cv_folds,
+            "ps_candidates": (
+                {name: learner_parameters(template) for name, template in self.ps_candidates.items()}
+                if self.ps_candidates is not None else None
+            ),
+            "or_candidates": (
+                {name: learner_parameters(template) for name, template in self.or_candidates.items()}
+                if self.or_candidates is not None else None
+            ),
             "ps_learner": (
-                type(self.ps_learner).__name__
-                if self._family == "crossfit" else None
+                type(self.ps_learner).__name__ if self.ps_learner is not None else None
             ),
             "ps_learner_parameters": (
                 learner_parameters(self.ps_learner)
                 if self._family == "crossfit" else None
             ),
             "or_learner": (
-                type(self.or_learner).__name__
-                if self._family == "crossfit" else None
+                type(self.or_learner).__name__ if self.or_learner is not None else None
             ),
             "or_learner_parameters": (
                 learner_parameters(self.or_learner)
