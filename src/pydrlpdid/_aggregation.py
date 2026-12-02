@@ -124,7 +124,8 @@ def horizon_aggregate(
     estimate = float(np.dot(weights, estimates))
     psi = None
     se = np.nan
-    if compute_influence:
+    missing_influence = [h for h in horizons if h not in psi_by_h] if compute_influence else []
+    if compute_influence and not missing_influence:
         matrix = np.column_stack([
             psi_by_h[h].reindex(cluster_universe, fill_value=0.0).to_numpy(dtype=float)
             for h in horizons
@@ -152,4 +153,7 @@ def horizon_aggregate(
         "weight_basis": weight_basis,
         "n_event_rows": total_event_rows,
     }
+    if missing_influence:
+        row["inference_unavailable_reason"] = "horizon_inference_unavailable"
+        row["inference_unavailable_horizons"] = tuple(missing_influence)
     return row, psi, []

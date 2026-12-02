@@ -102,6 +102,25 @@ def numeric_jacobian(moment_func, theta_hat: np.ndarray, eps: float = 1e-6) -> n
     return A
 
 
+def _equilibrate_jacobian(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Equilibrate rows and columns by invertible diagonal changes of scale."""
+    balanced = matrix.copy()
+    n = matrix.shape[0]
+    left, right = np.ones(n), np.ones(n)
+    for _ in range(20):
+        row = np.max(np.abs(balanced), axis=1)
+        row_step = np.divide(1.0, np.sqrt(row), out=np.ones(n), where=row > 0.0)
+        left *= row_step
+        balanced *= row_step[:, None]
+        col = np.max(np.abs(balanced), axis=0)
+        col_step = np.divide(1.0, np.sqrt(col), out=np.ones(n), where=col > 0.0)
+        right *= col_step
+        balanced *= col_step
+    if not (np.all(np.isfinite(balanced)) and np.all(np.isfinite(left)) and np.all(np.isfinite(right))):
+        raise JacobianError("Diagonal equilibration of the stacked Jacobian is non-finite.")
+    return balanced, left, right
+
+
 def stacked_influence(
     theta_hat: np.ndarray,
     moments_obs_func,
@@ -111,6 +130,7 @@ def stacked_influence(
     *,
     condition_limit: float = 1e12,
     unit_ids=None,
+    analytic_jacobian: Optional[np.ndarray] = None,
 ) -> dict:
     """Compute the cluster sandwich for a just-identified moment system.
 
@@ -126,6 +146,10 @@ def stacked_influence(
     parameter count.  Returning the bread, meat, and covariance makes the
     inferential calculation auditable instead of exposing only a standard
     error.
+
+    When an analytic derivative is provided, rank and conditioning are
+    verified after invertible diagonal equilibration. The moments and their
+    target contrast are kept in the original estimating system.
     """
     theta_hat = np.asarray(theta_hat, dtype=float)
     m_i = np.asarray(moments_obs_func(theta_hat), dtype=float)
@@ -148,24 +172,47 @@ def stacked_influence(
     cluster_labels = grouped.index.to_list()
     S = grouped.to_numpy(dtype=float)
 
-    mean_moment = lambda th: np.asarray(moments_obs_func(th), dtype=float).mean(axis=0)
-    A = numeric_jacobian(mean_moment, theta_hat, eps=eps)
-    if A.shape[0] != A.shape[1]:
+    analytic = analytic_jacobian is not None
+    if analytic:
+        A = np.asarray(analytic_jacobian, dtype=float)
+    else:
+        mean_moment = lambda th: np.asarray(moments_obs_func(th), dtype=float).mean(axis=0)
+        A = numeric_jacobian(mean_moment, theta_hat, eps=eps)
+    if A.shape != (q, len(theta_hat)) or q != len(theta_hat):
         raise JacobianError(
             f"Stacked system must be square for certified inference; got Jacobian {A.shape}."
         )
-    singular_values = np.linalg.svd(A, compute_uv=False)
+    if not np.all(np.isfinite(A)):
+        raise JacobianError("The stacked Jacobian is non-finite.")
+    if analytic:
+        checked, left, right = _equilibrate_jacobian(A)
+    else:
+        checked = A
+    singular_values = np.linalg.svd(checked, compute_uv=False)
     tol = np.finfo(float).eps * max(A.shape) * (singular_values[0] if singular_values.size else 0.0)
     rank = int(np.sum(singular_values > tol))
     min_sv = float(singular_values[-1]) if singular_values.size else 0.0
     cond = float(np.inf if min_sv == 0 else singular_values[0] / min_sv)
+    details = {"jacobian_rank": rank, "jacobian_condition": cond}
+    if analytic:
+        details.update(jacobian_raw_condition=float(np.linalg.cond(A)),
+                       jacobian_min_singular_value=min_sv)
     if rank < A.shape[0] or not np.isfinite(cond) or cond > condition_limit:
-        raise JacobianError(
+        error = JacobianError(
             f"Stacked Jacobian is singular or ill-conditioned: "
             f"rank={rank}/{A.shape[0]}, condition={cond:.3e}, "
             f"limit={condition_limit:.3e}, min_singular_value={min_sv:.3e}."
         )
-    Ainv = np.linalg.inv(A)
+        error.diagnostics = details
+        raise error
+    if analytic:
+        Ainv = right[:, None] * np.linalg.solve(checked, np.diag(left))
+        if not np.all(np.isfinite(Ainv)):
+            error = JacobianError("The equilibrated Jacobian inverse is non-finite.")
+            error.diagnostics = details
+            raise error
+    else:
+        Ainv = np.linalg.inv(A)
     meat = (S.T @ S) / float(n ** 2)
     covariance_full = Ainv @ meat @ Ainv.T
     common = {
@@ -174,8 +221,7 @@ def stacked_influence(
         "meat": meat,
         "n_obs": int(n),
         "n_clusters": int(len(cluster_labels)),
-        "jacobian_rank": rank,
-        "jacobian_condition": cond,
+        **details,
     }
     if target_grad is None:
         psi_obs = -(m_i @ Ainv.T) / n
@@ -193,7 +239,19 @@ def stacked_influence(
         }
 
     g = np.asarray(target_grad(theta_hat), dtype=float).reshape(-1, 1)
-    v = (Ainv.T @ g).reshape(-1)
+    if analytic:
+        v = (left[:, None] * np.linalg.solve(checked.T, right[:, None] * g)).reshape(-1)
+        reference = np.abs(A.T) @ np.abs(v) + np.abs(g.reshape(-1))
+        if (
+            not np.all(np.isfinite(v))
+            or not np.all(np.isfinite(reference))
+            or np.any(np.abs(A.T @ v - g.reshape(-1)) > 100 * np.finfo(float).eps * reference)
+        ):
+            error = JacobianError("The equilibrated solve did not reproduce the target derivative.")
+            error.diagnostics = details
+            raise error
+    else:
+        v = (Ainv.T @ g).reshape(-1)
     psi_obs = -(m_i @ v) / n
     psi_tau = -(S @ v) / n
     unit_frame = pd.DataFrame({
@@ -201,7 +259,7 @@ def stacked_influence(
         "_psi": psi_obs,
     })
     unit_grouped = unit_frame.groupby("_unit", sort=False)["_psi"].sum()
-    covariance_target = g.T @ covariance_full @ g
+    covariance_target = np.array([[psi_tau @ psi_tau]]) if analytic else g.T @ covariance_full @ g
     return {
         "cluster_labels": cluster_labels,
         "psi": psi_tau.reshape(-1, 1),

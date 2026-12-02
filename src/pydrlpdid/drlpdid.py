@@ -126,6 +126,10 @@ class LocalORResult:
     formula: str
     column_names: Tuple[str, ...]
     dropped_columns: Tuple[str, ...]
+    moment_exog: Optional[np.ndarray] = None
+    moment_params: Optional[np.ndarray] = None
+    weighted_design_condition: float = np.nan
+    weighted_design_min_relative_scale: float = np.nan
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +427,57 @@ def _tilting_diagnostics(
     }
 
 
+def _tilting_support_diagnostics(sample, time, ps_controls, treated, cluster_ids, odds):
+    """Describe independent clusters, weight concentration and marginal support."""
+    control = ~treated
+    control_odds = odds[control]
+    cluster_masses = (
+        pd.Series(control_odds / control_odds.max(), index=cluster_ids[control])
+        .groupby(level=0, sort=False).sum().to_numpy()
+    )
+    largest = int(np.argmax(cluster_masses))
+    residual_relative_mass = float(
+        np.delete(cluster_masses, largest).sum() / cluster_masses[largest]
+    )
+    shares = cluster_masses / cluster_masses.sum()
+    treated_count = int(pd.Series(cluster_ids[treated]).nunique())
+    numeric_controls = [
+        name for name in ps_controls
+        if name in sample and pd.api.types.is_numeric_dtype(sample[name])
+    ]
+    evaluated_cells = 0
+    disjoint_cells = 0
+    disjoint_columns = 0
+    outside_cells = 0
+    outside_columns = 0
+    for _, cell in sample.groupby(time, sort=False):
+        if not numeric_controls or cell["D_local"].nunique() < 2:
+            continue
+        evaluated_cells += 1
+        left = cell.loc[cell["D_local"].eq(1), numeric_controls]
+        right = cell.loc[cell["D_local"].eq(0), numeric_controls]
+        low, high = right.min(), right.max()
+        disjoint = (left.max() < low) | (left.min() > high)
+        outside = (left.mean() < low) | (left.mean() > high)
+        disjoint_cells += int(disjoint.any())
+        outside_cells += int(outside.any())
+        disjoint_columns += int(disjoint.sum())
+        outside_columns += int(outside.sum())
+    return {
+        "tilting_treated_cluster_count": treated_count,
+        "tilting_control_cluster_count": int(len(cluster_masses)),
+        "tilting_control_cluster_ess": float(1.0 / (shares @ shares)),
+        "tilting_max_control_cluster_share": float(shares[largest]),
+        "tilting_other_control_cluster_mass_relative": residual_relative_mass,
+        "tilting_marginal_reference_cells_evaluated": evaluated_cells,
+        "tilting_marginal_numeric_covariates_evaluated": len(numeric_controls),
+        "tilting_marginal_disjoint_reference_cells": disjoint_cells,
+        "tilting_marginal_disjoint_reference_cell_columns": disjoint_columns,
+        "tilting_marginal_outside_mean_reference_cells": outside_cells,
+        "tilting_marginal_outside_mean_reference_cell_columns": outside_columns,
+    }
+
+
 def _sandwich_diagnostics(influence: dict) -> dict:
     """Return compact, serializable diagnostics for a stacked sandwich."""
     covariance = np.asarray(influence["covariance"], dtype=float)
@@ -432,6 +487,11 @@ def _sandwich_diagnostics(influence: dict) -> dict:
         "sandwich_variance_uncorrected": float(covariance.reshape(-1)[0]),
         "sandwich_n_scores": int(influence["n_obs"]),
         "sandwich_n_clusters": int(influence["n_clusters"]),
+        **{
+            f"sandwich_{key}": float(influence[key])
+            for key in ("jacobian_raw_condition", "jacobian_min_singular_value")
+            if key in influence
+        },
     }
 
 
@@ -536,20 +596,27 @@ def _outcome_design(
     )
     X0 = X[control]
     y0 = y[control]
+    moment_exog = moment_params = None
+    weighted_design_condition = np.nan
+    min_relative_scale = np.nan
     if weights is None:
-        root_w = np.ones_like(y0)
+        beta, _, rank, singular = np.linalg.lstsq(X0, y0, rcond=None)
+        prediction = X @ beta
+        if singular.size and singular[-1] > 0.0:
+            weighted_design_condition = float(singular[0] / singular[-1])
+        if X.shape[1] > 1:
+            min_relative_scale = 1.0
     else:
         w = np.asarray(weights, dtype=float)
         if w.shape != y.shape:
             raise ValueError("Outcome-regression weights must match the local stack.")
-        w0 = w[control]
-        if np.any(~np.isfinite(w0)) or np.any(w0 <= 0):
-            raise ValueError("Outcome-regression weights must be finite and positive.")
-        root_w = np.sqrt(w0)
-    beta, _, rank, _ = np.linalg.lstsq(X0 * root_w[:, None], y0 * root_w, rcond=None)
-    if rank != X.shape[1] or not np.all(np.isfinite(beta)):
+        if np.any(~np.isfinite(w[control])) or np.any(w[control] < 0.0):
+            raise ValueError("Outcome-regression weights must be finite and nonnegative.")
+        (beta, prediction, moment_exog, moment_params,
+         rank, weighted_design_condition, min_relative_scale) = _weighted_outcome_qr(X, y, control, w)
+    if rank != X.shape[1] or not np.all(np.isfinite(beta)) or not np.all(np.isfinite(prediction)):
         raise NuisanceConvergenceError(
-            "The retained local outcome-regression basis is not full rank."
+            "The retained local outcome-regression basis has no finite full-rank fit."
         )
     fit = LocalORResult(
         params=np.asarray(beta, dtype=float),
@@ -558,8 +625,59 @@ def _outcome_design(
         formula=formula,
         column_names=retained,
         dropped_columns=dropped,
+        moment_exog=moment_exog,
+        moment_params=moment_params,
+        weighted_design_condition=weighted_design_condition,
+        weighted_design_min_relative_scale=min_relative_scale,
     )
-    return fit, X @ fit.params
+    return fit, prediction
+
+
+def _weighted_outcome_qr(X, y, control, weights):
+    """Fit the same WLS in an invertible, weighted-centered coordinate system."""
+    X0, y0 = X[control], y[control]
+    w0 = weights[control]
+    anchor = int(np.argmax(w0))
+    if w0[anchor] <= 0.0:
+        raise NuisanceConvergenceError("Outcome regression has no positive control weights.")
+    w0 = w0 / w0[anchor]
+    w0 /= w0.sum()
+    root_w = np.sqrt(w0)
+    # The intercept is part of every retained Patsy outcome design. Center
+    # in two steps so the dominant row can retain a sub-ulp deviation.
+    deviations = X[:, 1:] - X0[anchor, 1:]
+    shifts = w0 @ deviations[control]
+    centered = deviations - shifts
+    scales = np.linalg.norm(root_w[:, None] * centered[control], axis=0)
+    if np.any(~np.isfinite(scales)) or np.any(scales == 0.0):
+        raise NuisanceConvergenceError(
+            "The weighted outcome design has no variation for a retained column."
+        )
+    Z = np.column_stack((X[:, 0], centered / scales))
+    if not np.all(np.isfinite(Z)):
+        raise NuisanceConvergenceError("The centered outcome design is non-finite.")
+    Q, R = np.linalg.qr(root_w[:, None] * Z[control], mode="reduced")
+    singular_values = np.linalg.svd(R, compute_uv=False)
+    tolerance = np.finfo(float).eps * max(X0.shape) * singular_values[0]
+    rank = int(np.count_nonzero(singular_values > tolerance))
+    if rank != X.shape[1]:
+        raise NuisanceConvergenceError(
+            "The weighted outcome design has no full-rank fit after centering and scaling."
+        )
+    delta = y0 - y0[anchor]
+    params = np.linalg.solve(R, Q.T @ (root_w * delta))
+    params[0] += y0[anchor]
+    prediction = Z @ params
+    # Keep the original coefficients for design diagnostics. Inference and
+    # fitted values use the centered coordinates to avoid cancellation.
+    slopes = params[1:] / scales
+    intercept = params[0] - slopes @ (X0[anchor, 1:] + shifts)
+    raw_params = np.r_[intercept, slopes]
+    min_relative_scale = (
+        float(np.min(scales / np.std(X0[:, 1:], axis=0))) if scales.size else np.nan
+    )
+    condition = float(singular_values[0] / singular_values[-1])
+    return raw_params, prediction, Z, params, rank, condition, min_relative_scale
 
 
 # ---------------------------------------------------------------------------
@@ -1456,22 +1574,58 @@ def _compute_dr_improved(
         "or_retained_columns": tuple(fit_or.column_names),
         "or_dropped_columns": tuple(fit_or.dropped_columns),
         "or_regression": outcome_regression,
+        "tilting_or_weighted_condition": fit_or.weighted_design_condition,
+        "tilting_or_min_relative_scale": fit_or.weighted_design_min_relative_scale,
+        "tilting_or_solver": "weighted_centered_qr" if weighted_or else "ordinary_least_squares",
+        **_tilting_support_diagnostics(local_sample, time, ps_controls, d == 1, cluster_ids, odds),
         **_overlap_diagnostics(d, e_hat, odds),
     }
     n_params = int(len(beta_hat) + len(gamma_hat) + 2)
 
+    result = {
+        "estimate": tau_hat, "se": np.nan,
+        "n_moment_parameters": n_params,
+        "n_inference_rows": int(len(local_sample)),
+        "n_inference_clusters": int(local_sample[unit].nunique()),
+        **diagnostics,
+    }
     if not compute_influence:
-        return {
-            "estimate": tau_hat, "se": np.nan,
-            "n_moment_parameters": n_params,
-            "n_inference_rows": int(len(local_sample)),
-            "n_inference_clusters": int(local_sample[unit].nunique()),
-            **diagnostics,
-        }
+        return result
+    # The covariance needs variation among independent clusters on each
+    # side. A secondary odds mass below machine precision cannot supply it.
+    if diagnostics["tilting_treated_cluster_count"] < 2:
+        result["inference_unavailable_reason"] = "insufficient_treated_clusters"
+        return result
+    if (
+        diagnostics["tilting_control_cluster_count"] < 2
+        or 1.0 + diagnostics["tilting_other_control_cluster_mass_relative"] == 1.0
+    ):
+        result["inference_unavailable_reason"] = "insufficient_effective_control_clusters"
+        return result
 
-    theta_hat = np.concatenate([beta_hat, gamma_hat, np.array([mu1_hat, mu0_hat])])
+    # Freeze the invertible OR coordinate change when differentiating. Its
+    # sample variation multiplies a zero mean OR score at the fitted root.
+    Z = fit_or.moment_exog if weighted_or else z_all
+    beta = fit_or.moment_params if weighted_or else beta_hat
+    theta_hat = np.r_[beta, gamma_hat, mu1_hat, mu0_hat]
+    n = len(local_sample)
+    pb, pg = Z.shape[1], X.shape[1]
+    gamma_slice = slice(pb, pb + pg)
+    control_odds = (1.0 - d) * odds
+    analytic_jacobian = np.zeros((n_params, n_params))
+    or_weight = control_odds if weighted_or else (1.0 - d)
+    analytic_jacobian[:pb, :pb] = -(Z.T @ (or_weight[:, None] * Z)) / n
+    if weighted_or:
+        analytic_jacobian[:pb, gamma_slice] = Z.T @ ((control_odds * resid)[:, None] * X) / n
+    analytic_jacobian[gamma_slice, gamma_slice] = -(X.T @ (control_odds[:, None] * X)) / n
+    analytic_jacobian[-2, :pb] = -(d @ Z) / n
+    analytic_jacobian[-2, -2] = -d.mean()
+    analytic_jacobian[-1, :pb] = -(control_odds @ Z) / n
+    analytic_jacobian[-1, gamma_slice] = (control_odds * (resid - mu0_hat)) @ X / n
+    analytic_jacobian[-1, -1] = -control_odds.mean()
     if balance_penalty > 0.0:
         penalty_diagonal = np.asarray(fit_ps.penalty_diagonal, dtype=float)
+        analytic_jacobian[gamma_slice, gamma_slice] -= balance_penalty * np.diag(penalty_diagonal)
         centered_square = (X - X.mean(axis=0)) ** 2
         # Preserve the fitted moment while carrying the influence of the
         # empirical variance on the penalized covariate columns.
@@ -1480,13 +1634,12 @@ def _compute_dr_improved(
         ) * (penalty_diagonal > 0.0)
 
     def moments_obs(theta):
-        pb, pg = z_all.shape[1], X.shape[1]
         beta, gamma = theta[:pb], theta[pb:pb + pg]
         mu1, mu0 = theta[pb + pg], theta[pb + pg + 1]
-        resid_theta = y - z_all @ beta
+        resid_theta = y - Z @ beta
         odds_theta = _safe_exp(X @ gamma)
         or_weight = odds_theta if weighted_or else 1.0
-        m_beta = (((1.0 - d) * or_weight)[:, None]) * z_all * resid_theta[:, None]
+        m_beta = (((1.0 - d) * or_weight)[:, None]) * Z * resid_theta[:, None]
 
         # IPT propensity-score moment.
         m_gamma = X * (d - (1.0 - d) * odds_theta)[:, None]
@@ -1502,14 +1655,29 @@ def _compute_dr_improved(
         g[-1] = -1.0
         return g
 
-    infl = stacked_influence(
-        theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
-        unit_ids=unit_ids,
-    )
+    try:
+        infl = stacked_influence(
+            theta_hat, moments_obs, cluster_ids, target_grad=target_grad,
+            unit_ids=unit_ids, analytic_jacobian=analytic_jacobian,
+        )
+    except (JacobianError, np.linalg.LinAlgError) as error:
+        result.update(
+            inference_unavailable_reason="tilting_jacobian_unavailable",
+            sandwich_jacobian_failure=str(error),
+            **{f"sandwich_{key}": value for key, value in getattr(error, "diagnostics", {}).items()},
+        )
+        return result
     psi = infl["psi"].reshape(-1)
+    se = se_from_influence(psi)
+    if not np.isfinite(se) or se == 0.0:
+        result.update(
+            inference_unavailable_reason="degenerate_tilting_influence",
+            **_sandwich_diagnostics(infl),
+        )
+        return result
     return {
-        "estimate": tau_hat,
-        "se": se_from_influence(psi),
+        **result,
+        "se": se,
         "psi_by_cluster": pd.Series(
             psi, index=pd.Index(infl["cluster_labels"]), dtype=float
         ),
@@ -1517,11 +1685,7 @@ def _compute_dr_improved(
             infl["psi_by_unit"].reshape(-1),
             index=pd.Index(infl["unit_labels"]), dtype=float,
         ),
-        "n_moment_parameters": n_params,
-        "n_inference_rows": int(len(local_sample)),
-        "n_inference_clusters": int(local_sample[unit].nunique()),
         **_sandwich_diagnostics(infl),
-        **diagnostics,
     }
 
 
@@ -2692,23 +2856,35 @@ class DRLPDID:
             n = int(result["n_inference_rows"])
             g = int(result["n_inference_clusters"])
             if g <= 1 or n <= k_reference:
-                raise InferenceError(
+                message = (
                     "CR1 requires at least two clusters and more inference "
                     "rows than reference parameters; "
                     f"got G={g}, n={n}, K_ref={k_reference}."
                 )
-            factor = float(np.sqrt(
-                (g / (g - 1.0))
-                * ((n - 1.0) / (n - k_reference))
-            ))
-            result["psi_by_cluster"] = factor * result["psi_by_cluster"]
-            if "psi_by_unit" in result:
-                result["psi_by_unit"] = factor * result["psi_by_unit"]
-            result["se"] = se_from_influence(result["psi_by_cluster"].to_numpy())
+                if self.estimation_method not in {"dr-ipt", "dr-ab-ipt"}:
+                    raise InferenceError(message)
+                result["inference_unavailable_reason"] = "insufficient_cr1_degrees_of_freedom"
+                result["sandwich_failure_message"] = message
+            else:
+                factor = float(np.sqrt(
+                    (g / (g - 1.0))
+                    * ((n - 1.0) / (n - k_reference))
+                ))
+                result["psi_by_cluster"] = factor * result["psi_by_cluster"]
+                if "psi_by_unit" in result:
+                    result["psi_by_unit"] = factor * result["psi_by_unit"]
+                result["se"] = se_from_influence(result["psi_by_cluster"].to_numpy())
             result["cr1_parameters"] = k_reference
+        if result.get("inference_unavailable_reason"):
+            result.pop("psi_by_cluster", None)
+            result.pop("psi_by_unit", None)
+            result["se"] = np.nan
+            factor = np.nan
         result["small_sample_factor"] = factor
         result["small_sample_variance_factor"] = float(factor ** 2)
-        result["covariance_estimator"] = "cluster_sandwich"
+        result["covariance_estimator"] = (
+            "unavailable" if result.get("inference_unavailable_reason") else "cluster_sandwich"
+        )
         return result
 
     # ------------------------------------------------------------------
@@ -2822,6 +2998,7 @@ class DRLPDID:
         rows: list[dict] = []
         unsupported_horizons: dict[int, str] = {}
         failed_horizons: dict[int, dict[str, str]] = {}
+        inference_unavailable_horizons: dict[int, str] = {}
         nuisance_diagnostics: dict[int, dict] = {}
         support_diagnostics_by_h: dict[int, dict] = {}
         control_unit_ids: set = set()
@@ -2975,18 +3152,32 @@ class DRLPDID:
                         "small_sample_variance_factor",
                         "cr1_parameters", "covariance_estimator",
                         "n_moment_parameters", "n_inference_rows",
-                        "n_inference_clusters",
+                        "n_inference_clusters", "inference_unavailable_reason",
                     }
                 )
             }
+            clusters_by_h[int(h)] = pd.Index(
+                or_training[inference_cluster].dropna().unique()
+            )
+            row = _make_row(
+                h, est, se, self.alpha,
+                int(fit.get("n_inference_clusters", len(clusters_by_h[int(h)]))),
+                counts=counts,
+            )
+            reason = fit.get("inference_unavailable_reason")
+            row["horizon_status"] = "point_only" if reason else "estimated"
+            if reason:
+                row["inference_unavailable_reason"] = reason
+                inference_unavailable_horizons[int(h)] = reason
+            rows.append(row)
+            if reason:
+                continue
+
             local_psi = fit.get(
                 "psi_by_cluster",
                 pd.Series(
                     0.0, index=pd.Index(or_training[inference_cluster].unique())
                 ),
-            )
-            clusters_by_h[int(h)] = pd.Index(
-                or_training[inference_cluster].dropna().unique()
             )
             psi_by_h[int(h)] = local_psi.reindex(
                 cluster_universe, fill_value=0.0
@@ -2997,13 +3188,6 @@ class DRLPDID:
             psi_by_unit_h[int(h)] = local_unit_psi.reindex(
                 unit_universe, fill_value=0.0
             )
-            row = _make_row(
-                h, est, se, self.alpha,
-                int(fit.get("n_inference_clusters", len(clusters_by_h[int(h)]))),
-                counts=counts,
-            )
-            row["horizon_status"] = "estimated"
-            rows.append(row)
 
         if isinstance(self.base_period, int) and self.base_period == -1:
             rows.append({
@@ -3043,6 +3227,17 @@ class DRLPDID:
                 "Some horizons failed during nuisance estimation or inference "
                 "and were returned as NaN because "
                 "horizon_failure_policy='continue': " + details,
+                UserWarning,
+                stacklevel=2,
+            )
+        if inference_unavailable_horizons:
+            details = ", ".join(
+                f"h={h} ({reason})"
+                for h, reason in sorted(inference_unavailable_horizons.items())
+            )
+            warnings.warn(
+                "Point estimates were retained without inference at these horizons: "
+                + details,
                 UserWarning,
                 stacklevel=2,
             )
@@ -3110,7 +3305,7 @@ class DRLPDID:
                     if fit_pre is not None and compute_influence else np.nan
                 )
                 term_pre = "pre [pooled]"
-                if compute_influence and fit_pre is not None:
+                if compute_influence and fit_pre is not None and "psi_by_cluster" in fit_pre:
                     psi_by_scalar[term_pre] = fit_pre[
                         "psi_by_cluster"
                     ].reindex(cluster_universe, fill_value=0.0)
@@ -3131,6 +3326,10 @@ class DRLPDID:
                         "weight_basis": "joint_pooled_outcome_regression",
                         "n_event_rows": int(fit_pre.get("n_event_rows", 0)),
                     })
+                    if fit_pre.get("inference_unavailable_reason"):
+                        scalar_rows[-1]["inference_unavailable_reason"] = fit_pre[
+                            "inference_unavailable_reason"
+                        ]
             elif unsupported_pre and "pooled" in resolved_pre_aggregations:
                 warnings.warn(
                     "The pooled pre-treatment placebo was not estimated "
@@ -3207,7 +3406,7 @@ class DRLPDID:
             else:
                 se_p = float(fit_p["se"]) if compute_influence else np.nan
                 scalar_specs[term] = (requested, "pooled")
-                if compute_influence:
+                if compute_influence and "psi_by_cluster" in fit_p:
                     psi_by_scalar[term] = fit_p["psi_by_cluster"].reindex(
                         cluster_universe, fill_value=0.0
                     )
@@ -3228,6 +3427,10 @@ class DRLPDID:
                     "weight_basis": "joint_pooled_outcome_regression",
                     "n_event_rows": int(fit_p.get("n_event_rows", 0)),
                 })
+                if fit_p.get("inference_unavailable_reason"):
+                    scalar_rows[-1]["inference_unavailable_reason"] = fit_p[
+                        "inference_unavailable_reason"
+                    ]
         if effective_policy_window is not None:
             lo, hi = effective_policy_window
             for method in resolved_post_aggregations:
@@ -3283,7 +3486,7 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.11.1",
+            "package_version": "0.11.2",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3440,6 +3643,11 @@ class DRLPDID:
             "or_covariates": or_base_covariates,
             "unsupported_horizons": unsupported_horizons,
             "failed_horizons": failed_horizons,
+            "inference_unavailable_horizons": inference_unavailable_horizons,
+            "inference_unavailable_scalars": {
+                row["term"]: row["inference_unavailable_reason"]
+                for row in scalar_rows if row.get("inference_unavailable_reason")
+            },
             "rank_deficient_action": self.rank_deficient_action,
             "rank_dropped_columns": rank_dropped_columns,
             "nuisance_diagnostics": nuisance_diagnostics,
@@ -3653,6 +3861,8 @@ class DRLPDID:
         )
         active_event_vcov = analytic_event_vcov.copy()
         bootstrap_draws = pd.DataFrame()
+        unavailable_horizons = core["metadata"]["inference_unavailable_horizons"]
+        unavailable_scalars = core["metadata"]["inference_unavailable_scalars"]
 
         if self.inference == "multiplier":
             rng = np.random.default_rng(self.seed)
@@ -3684,18 +3894,19 @@ class DRLPDID:
                 event_df.loc[band_mask, "multiplier_ci_lower"] = mb["ci_lower"]
                 event_df.loc[band_mask, "multiplier_ci_upper"] = mb["ci_upper"]
                 event_df.loc[band_mask, "multiplier_p_value"] = mb["p_values"]
-                event_df.loc[band_mask, "sim_ci_lower"] = mb["sim_ci_lower"]
-                event_df.loc[band_mask, "sim_ci_upper"] = mb["sim_ci_upper"]
-                critical_value = mb["cband_crit"]
-            else:
-                critical_value = np.nan
+                if not unavailable_horizons:
+                    event_df.loc[band_mask, "sim_ci_lower"] = mb["sim_ci_lower"]
+                    event_df.loc[band_mask, "sim_ci_upper"] = mb["sim_ci_upper"]
             core["metadata"].update({
                 "multiplier": {
-                    "critical_value": critical_value,
+                    "critical_value": (
+                        mb["cband_crit"] if band_horizons and not unavailable_horizons else np.nan
+                    ),
                     "weight_type": self.bootstrap_weights,
                     "n_bootstrap": self.n_bootstrap,
                     "seed": self.seed,
-                    "simultaneous_band_horizons": tuple(band_horizons),
+                    "simultaneous_band_horizons": () if unavailable_horizons else tuple(band_horizons),
+                    "pointwise_horizons": tuple(band_horizons),
                 }
             })
             if not scalars.empty:
@@ -3728,10 +3939,25 @@ class DRLPDID:
                     scalar_bootstrapped
                 )
 
-        if self.inference == "cluster_bootstrap":
+        bootstrap_scalars = [
+            term for term in scalars.get("term", ()) if term not in unavailable_scalars
+        ]
+        bootstrap_has_target = (
+            bool(bootstrap_scalars)
+            or (
+                event_df["horizon"].ne(self.base_period)
+                & np.isfinite(event_df["estimate"])
+                & ~event_df["horizon"].isin(unavailable_horizons)
+            ).any()
+        )
+        if self.inference == "cluster_bootstrap" and (
+            bootstrap_has_target or not (unavailable_horizons or unavailable_scalars)
+        ):
             rng = np.random.default_rng(self.seed)
             original = {
-                "event_index": event_df["horizon"].tolist(),
+                "event_index": [
+                    h for h in event_df["horizon"] if h not in unavailable_horizons
+                ],
                 "event_hat": dict(zip(event_df["horizon"], event_df["estimate"])),
                 "event_covariance_horizons": [
                     int(row["horizon"])
@@ -3740,9 +3966,7 @@ class DRLPDID:
                     and np.isfinite(row["estimate"])
                     and np.isfinite(row["se"])
                 ],
-                "scalar_terms": (
-                    scalars["term"].tolist() if "term" in scalars else []
-                ),
+                "scalar_terms": bootstrap_scalars,
                 "scalar_hat": (
                     dict(zip(scalars["term"], scalars["estimate"]))
                     if "term" in scalars else {}
@@ -3825,6 +4049,14 @@ class DRLPDID:
                 active_event_vcov.loc[hs, hs] = boot["event_vcov"].to_numpy(
                     dtype=float
                 )
+        elif self.inference == "cluster_bootstrap":
+            core["metadata"]["cluster_bootstrap"] = {
+                "n_requested": self.n_bootstrap,
+                "n_successful": 0,
+                "n_joint_event_successful": 0,
+                "skipped_reason": "no_target_with_available_inference",
+                "seed": self.seed,
+            }
 
         for frame in (event_df, scalars):
             if not frame.empty:
@@ -3852,10 +4084,13 @@ class DRLPDID:
         )
         if only_pooled:
             small_sample_details = small_sample_details.iloc[0:0].copy()
-        core["metadata"]["event_study_vcov_source"] = (
+        covariance_source = (
             "paired_cluster_bootstrap"
             if self.inference == "cluster_bootstrap" else "cluster_sandwich"
         )
+        if unavailable_horizons and not np.isfinite(active_event_vcov.to_numpy(dtype=float)).any():
+            covariance_source = "unavailable"
+        core["metadata"]["event_study_vcov_source"] = covariance_source
         core["metadata"]["influence_function_level"] = {
             "unit": unit,
             "cluster": self.cluster or unit,

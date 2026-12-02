@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.11.2
+
+- Exact and approximate DR tilting use a centered weighted QR regression
+  and an analytic, equilibrated sandwich. The outcome-regression basis,
+  comparison sample, and balance penalty remain user-controlled.
+- Finite tilting estimates with unavailable inference are reported as
+  `point_only`. The result records the reason and leaves the corresponding
+  interval, influence contributions and covariance entries unavailable.
+  A complete fixed-horizon aggregate can keep its point without an interval.
+  When any horizon is `point_only`, the full-path multiplier band is
+  unavailable. Paired cluster bootstrap respects the original inference
+  availability.
+- Tilting diagnostics report concentration by independent cluster and
+  empirical marginal support by reference date.
+
 ## 0.11.1
 
 - Move `EfficientDRLPDID` and `EfficientDRLPDIDResults` to `pyFCDSB` 0.0.2.

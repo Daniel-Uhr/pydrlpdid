@@ -29,7 +29,7 @@ def build_event_inference_surfaces(
     """Build labeled influence matrices and their analytic covariance.
 
     Contributions are already normalized and finite-sample corrected by the
-    estimator.  Unsupported or failed horizons remain explicit NaN columns;
+    estimator.  Horizons without inference remain explicit NaN columns;
     the normalized base period is omitted from all three public surfaces.
     """
     if event_study.empty or "horizon" not in event_study:
@@ -104,6 +104,7 @@ def build_small_sample_details(
         if horizon == base_period:
             continue
         diagnostic = nuisance_diagnostics.get(horizon, {})
+        unavailable = event_row.get("horizon_status") == "point_only"
         se_factor = diagnostic.get(
             "small_sample_factor", event_row.get("small_sample_factor", np.nan)
         )
@@ -127,12 +128,14 @@ def build_small_sample_details(
             ),
             "se_factor": se_factor,
             "variance_factor": variance_factor,
-            "analytic_covariance": "cluster_sandwich",
+            "analytic_covariance": "unavailable" if unavailable else "cluster_sandwich",
             "active_covariance": (
-                "paired_cluster_bootstrap"
-                if inference == "cluster_bootstrap" else "cluster_sandwich"
+                "unavailable" if unavailable else (
+                    "paired_cluster_bootstrap"
+                    if inference == "cluster_bootstrap" else "cluster_sandwich"
+                )
             ),
-            "applied_to_active_covariance": inference != "cluster_bootstrap",
+            "applied_to_active_covariance": not unavailable and inference != "cluster_bootstrap",
         })
     return pd.DataFrame(rows)
 
@@ -516,12 +519,18 @@ class EventStudyResults:
                 )
         if self.inference == "cluster_bootstrap":
             boot = self.metadata.get("cluster_bootstrap", {})
-            if boot:
+            if boot.get("skipped_reason"):
+                lines.append("Cluster bootstrap skipped: no target with available inference.")
+            elif boot:
                 completed = f"{boot.get('n_successful')}/{boot.get('n_requested')}"
                 lines.append(
                     f"Bootstrap successful:      "
                     f"{completed:>24}"
                 )
+        unavailable_horizons = self.metadata.get("inference_unavailable_horizons", {})
+        if unavailable_horizons:
+            horizons = ", ".join(str(h) for h in sorted(unavailable_horizons))
+            lines.append(f"Horizons with point estimates only: {horizons}")
 
         id_w = 34
         header = (

@@ -61,7 +61,7 @@ class FormalAPITests(unittest.TestCase):
         self.assertIsNone(importlib.util.find_spec("pydrlpdid.efficient_drlpdid"))
 
     def test_version_and_constructor_are_narrow(self):
-        self.assertEqual(__version__, "0.11.1")
+        self.assertEqual(__version__, "0.11.2")
         parameters = set(inspect.signature(DRLPDID).parameters)
         self.assertEqual(
             parameters,

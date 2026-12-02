@@ -1,4 +1,4 @@
-# pydrlpdid 0.11.1
+# pydrlpdid 0.11.2
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -15,13 +15,13 @@ approximate balancing, and cluster-cross-fitted orthogonal scores.
 To install this version from GitHub:
 
 ```bash
-python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.1"
+python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.2"
 ```
 
 On Windows, `py -3.10` can be used to select Python 3.10 explicitly:
 
 ```powershell
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.1"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.2"
 ```
 
 Alternatively, clone the project and install it from the repository folder:
@@ -315,10 +315,15 @@ same odds as the ATT score. With `dr-ipt` these are the exact IPT odds, and with
 `outcome_regression="ols"` to fit an unweighted control regression while keeping
 the same ATT score weights. This setting also reproduces the outcome-regression
 convention of `dr-ab-ipt` in 0.11.0. Inference uses the moments of the chosen
-regression and accounts for estimated odds in the WLS regression. For either
-DR-AB-IPT regression choice it also propagates the empirical covariate
+regression and accounts for estimated odds in the WLS regression. Weighted
+centering and scaling with a QR solve stabilize the existing WLS objective.
+Both regression options for augmented tilting use an analytic sandwich
+Jacobian with numerical equilibration. For either DR-AB-IPT regression choice
+the sandwich also propagates the empirical covariate
 variances used in the penalty. Explicit OLS preserves the 0.11.0 point
-estimates, while its updated standard errors can differ.
+estimates up to numerical tolerance, while its updated standard errors can
+differ. `dr-ipw` continues to use OLS on eligible controls with logit odds in
+the ATT score.
 
 The two approximate-balancing methods require exactly one declared penalty
 rule. `balance_penalty=lambda` is fixed: it stabilizes the weights and
@@ -329,9 +334,19 @@ number of independent inference clusters in the local horizon. The rule
 requires `c>0` and `a>0.5`. Under the documented fixed-dimensional, overlap,
 and log-linear-odds assumptions, it restores the propensity route and
 first-order equivalence to exact DR-IPT with the same outcome-regression
-procedure. Neither finite-sample MSE dominance
-nor an optimal `c` is claimed. Both rules are scale invariant, penalize only
-covariate slopes, and preserve exact intercept and calendar margins.
+procedure. Both rules are scale invariant, penalize only covariate slopes,
+and preserve exact intercept and calendar margins.
+
+For a reference DR-AB-IPT analysis, specify `balance_penalty_rate=(1.0, 0.75)`
+explicitly. It uses `G_h**(-0.75)` on each local horizon. Prespecify a fixed
+grid such as `0.001`, `0.01`, `0.05`, and `0.1` for sensitivity analysis, and
+compare the paths at the same covariates, risk sets and aggregation weights.
+Report the differences in estimates and available intervals. The rate is a
+reference specification under the regularity conditions above. Finite-sample
+risk and coverage depend on the design. With a fixed penalty, OLS can also
+show how the results depend on the control outcome regression while retaining
+the approximate odds in the score. A penalty chosen after inspecting the
+estimates or their intervals requires its own inferential justification.
 
 ```python
 approximate = DRLPDID(
@@ -347,6 +362,7 @@ augmented = DRLPDID(
     outcome_regression="wls",  # default; use "ols" for an unweighted outcome regression
     pre_window=5,
     post_window=25,
+    inference="cluster",
     balance_penalty_rate=(1.0, 0.75),  # lambda_h=G_h^(-3/4)
 ).fit(df, outcome="y", unit="id", time="year",
       treatment="treated", covariates=["x1", "x2"])
@@ -500,14 +516,51 @@ the target moment (`K=1`), not an undefined number of learner parameters.
 method-specific `diff-diff` covariance convention; explicit `"cr1"` and
 `"none"` remain available.
 
-`DRLPDID` fails closed by default when a horizon-specific nuisance model or
-certified sandwich cannot be estimated. For an explicitly discontinuous event
-path, set `horizon_failure_policy="continue"`. The failed horizon is retained
-as a NaN row with `horizon_status="failed"`, its exception is stored in
-`result.metadata["failed_horizons"]`, and later horizons are attempted.
-Multiplier bands use only successfully estimated horizons. An equal-horizon or
-event-weighted scalar that requests a failed horizon is not silently redefined
-over the remaining horizons.
+`DRLPDID` distinguishes failures to fit the point estimate from unavailable
+inference on a fitted estimate.
+
+- If a horizon's point fit fails, `horizon_failure_policy="error"` raises
+  by default. With `"continue"`, the failed horizon keeps a NaN estimate and
+  `horizon_status="failed"`. The exception is recorded in
+  `result.metadata["failed_horizons"]` and later horizons are attempted.
+- For `dr-ipt` and `dr-ab-ipt`, with either WLS or OLS, a fitted horizon whose
+  inference fails a numerical or support check retains its estimate with
+  `horizon_status="point_only"`. Its standard error, p-value and confidence
+  limits are unavailable. Read `inference_unavailable_reason` in the event-study
+  table and `result.metadata["inference_unavailable_horizons"]` for the recorded
+  reasons. This status applies with either failure policy.
+
+Examples of guarded cases are a single treated cluster, effectively all
+control odds mass in one cluster at machine precision, a singular Jacobian
+and degenerate influence contributions. A horizon that passes these checks
+still requires a credible comparison and enough independent information for
+the asymptotic approximation.
+
+For a fitted horizon, inspect `result.metadata["nuisance_diagnostics"][h]`:
+
+- `tilting_treated_cluster_count` and `tilting_control_cluster_count` count
+  distinct clusters in each arm. `tilting_control_cluster_ess` and
+  `tilting_max_control_cluster_share` use odds mass summed within each control
+  cluster. In finite samples unequal odds generally put ESS below the number
+  of control clusters, so use those quantities as distinct diagnostics.
+- `tilting_marginal_disjoint_reference_cells` counts reference dates at which
+  at least one numeric propensity covariate has disjoint ranges across arms.
+  `tilting_marginal_outside_mean_reference_cells` counts dates where at least
+  one treated covariate mean falls outside the corresponding control range.
+  These are marginal checks. Assess joint support on the full design.
+- `tilting_or_weighted_condition`, `sandwich_jacobian_raw_condition`, and
+  `sandwich_jacobian_condition`, when available, describe the numerical
+  conditioning of the regression and the sandwich before and after
+  equilibration. Assess overlap separately from numerical convergence.
+
+A linear aggregate over a declared window uses its original horizons and
+weights. If a required point fit failed, the aggregate is unavailable. If all
+points are available and at least one required horizon has only a point estimate,
+the point aggregate is available and its interval is unavailable. See
+`result.metadata["inference_unavailable_scalars"]` for aggregate-level reasons. The
+simultaneous band for the whole event path is unavailable when it contains a
+`point_only` horizon. A paired cluster bootstrap cannot replace guarded
+inference on that horizon.
 
 ```python
 result = DRLPDID(
@@ -523,6 +576,9 @@ result = DRLPDID(
     first_treat="first_treat",
     covariates=["x1", "x2"],
 )
+
+print(result.event_study[["horizon", "estimate", "se", "horizon_status"]])
+print(result.metadata["inference_unavailable_horizons"])
 ```
 
 `cluster` may equal the panel-unit column or name a coarser grouping such as
@@ -545,7 +601,8 @@ cr1 = result.small_sample_correction_details
 Rows and columns of `event_study_vcov` are the reported lead and lag horizons,
 excluding the normalized reference period. Under analytic cluster inference,
 if `Psi` is `cluster_influence_functions`, then
-`event_study_vcov = Psi.T @ Psi`; its diagonal therefore equals the squared
+`event_study_vcov = Psi.T @ Psi` on horizons with available inference.
+Its diagonal therefore equals the squared
 standard errors in `result.event_study`. `influence_functions` has one row per
 physical panel unit. Summing those rows by the cluster declared in `.fit()`
 reproduces `cluster_influence_functions`. These are finite-sample-scaled
@@ -557,8 +614,8 @@ covariance of the jointly successful full event paths retained in
 `result.bootstrap_draws`. The analytic sandwich remains available separately
 as `result.analytic_event_study_vcov`. A draw that does not estimate the whole
 reported event path is excluded from this joint covariance, and the joint
-success count is recorded in bootstrap metadata. Failed or unsupported
-horizons remain explicit NaN rows and columns.
+success count is recorded in bootstrap metadata. Failed, unsupported and
+`point_only` horizons have explicit NaN covariance rows and columns.
 
 `small_sample_correction_details` reports both CR1 conventions. For horizon
 `h`, the variance multiplier is
