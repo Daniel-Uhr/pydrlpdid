@@ -3248,6 +3248,84 @@ class DRLPDID:
         scalar_specs: dict = {}
         psi_by_scalar: Dict[str, pd.Series] = {}
         scalar_missing_horizons: list[int] = []
+        failed_aggregates: dict = {}
+        by_h = event_df.set_index("horizon")
+
+        def append_pooled_summary(
+            term, window, horizons, pooled_controls, pooled_ps, pooled_or,
+            unsupported=(),
+        ):
+            fit = {}
+            failure = None
+            if unsupported:
+                failure = (
+                    "unsupported_horizons",
+                    f"These requested horizons are unsupported: {list(unsupported)}.",
+                )
+            else:
+                try:
+                    fit = self._fit_pooled_window(
+                        df, outcome, unit, time, horizons, window,
+                        pooled_controls, stack_user_covariates, pooled_ps, pooled_or,
+                        compute_influence, inference_cluster=inference_cluster,
+                    ) or {}
+                except (NuisanceConvergenceError, JacobianError, InferenceError) as exc:
+                    if self.horizon_failure_policy == "error":
+                        raise
+                    failure = (type(exc).__name__, str(exc))
+
+            estimate = float(fit.get("estimate", np.nan))
+            if failure is None and not np.isfinite(estimate):
+                failure = (
+                    "nonfinite_estimate" if fit else "no_common_support",
+                    f"The common sample produced no finite estimate for horizons {horizons}."
+                    if fit else f"No identified common sample for horizons {horizons}.",
+                )
+            if failure is not None:
+                failure_type, message = failure
+                failed_aggregates[term] = {
+                    "failure_type": failure_type,
+                    "message": message,
+                }
+                warnings.warn(
+                    f"The pooled {window}-treatment aggregate was not estimated "
+                    f"({failure_type}): {message}",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                estimate = np.nan
+
+            se = float(fit["se"]) if failure is None and compute_influence else np.nan
+            row = {
+                "term": term, "window": window, "aggregation": "pooled",
+                "estimate": estimate, "se": se,
+                **analytic_cluster_inference(
+                    estimate, se, self.alpha,
+                    int(fit.get("n_inference_clusters", 0)),
+                ),
+                "n_horizons": len(horizons),
+                "horizons": tuple(horizons),
+                "weights": None,
+                "weight_basis": "joint_pooled_outcome_regression",
+                "n_event_rows": fit.get("n_event_rows", np.nan),
+                "aggregate_status": "estimated",
+            }
+            if failure is not None:
+                row.update(
+                    aggregate_status="failed",
+                    failure_type=failure_type,
+                    failure_message=message,
+                )
+            else:
+                scalar_specs[term] = (horizons, "pooled")
+                if compute_influence and "psi_by_cluster" in fit:
+                    psi_by_scalar[term] = fit["psi_by_cluster"].reindex(
+                        cluster_universe, fill_value=0.0
+                    )
+                if fit.get("inference_unavailable_reason"):
+                    row["aggregate_status"] = "point_only"
+                    row["inference_unavailable_reason"] = fit["inference_unavailable_reason"]
+            scalar_rows.append(row)
 
         effective_policy_window = self.policy_window
         if self._automatic_aggregates and effective_policy_window is None:
@@ -3262,12 +3340,11 @@ class DRLPDID:
                 if _pooled_pre_horizons is None
                 else [int(h) for h in _pooled_pre_horizons]
             )
-            by_h = event_df.set_index("horizon")
             unsupported_pre = [
                 h for h in requested_pre
                 if h not in by_h.index or not np.isfinite(by_h.loc[h, "estimate"])
             ]
-            if requested_pre and not unsupported_pre and "pooled" in resolved_pre_aggregations:
+            if requested_pre and "pooled" in resolved_pre_aggregations:
                 pooled_overlap = (
                     set().union(*(
                         (
@@ -3291,51 +3368,10 @@ class DRLPDID:
                 pooled_stack_controls = list(dict.fromkeys(
                     pooled_ps_controls + pooled_or_controls
                 ))
-                fit_pre = self._fit_pooled_window(
-                    df, outcome, unit, time, requested_pre, "pre",
-                    pooled_stack_controls, stack_user_covariates,
+                append_pooled_summary(
+                    "pre [pooled]", "pre", requested_pre, pooled_stack_controls,
                     pooled_ps_controls, pooled_or_controls,
-                    compute_influence, inference_cluster=inference_cluster,
-                )
-                estimate_pre = (
-                    float(fit_pre["estimate"]) if fit_pre is not None else np.nan
-                )
-                se_pre = (
-                    float(fit_pre["se"])
-                    if fit_pre is not None and compute_influence else np.nan
-                )
-                term_pre = "pre [pooled]"
-                if compute_influence and fit_pre is not None and "psi_by_cluster" in fit_pre:
-                    psi_by_scalar[term_pre] = fit_pre[
-                        "psi_by_cluster"
-                    ].reindex(cluster_universe, fill_value=0.0)
-                if np.isfinite(estimate_pre):
-                    inference_pre = analytic_cluster_inference(
-                        estimate_pre, se_pre, self.alpha,
-                        int(fit_pre.get("n_inference_clusters", 0)),
-                    )
-                    scalar_specs[term_pre] = (requested_pre, "pooled")
-                    scalar_rows.append({
-                        "term": term_pre, "window": "pre",
-                        "aggregation": "pooled",
-                        "estimate": estimate_pre, "se": se_pre,
-                        **inference_pre,
-                        "n_horizons": len(requested_pre),
-                        "horizons": tuple(requested_pre),
-                        "weights": None,
-                        "weight_basis": "joint_pooled_outcome_regression",
-                        "n_event_rows": int(fit_pre.get("n_event_rows", 0)),
-                    })
-                    if fit_pre.get("inference_unavailable_reason"):
-                        scalar_rows[-1]["inference_unavailable_reason"] = fit_pre[
-                            "inference_unavailable_reason"
-                        ]
-            elif unsupported_pre and "pooled" in resolved_pre_aggregations:
-                warnings.warn(
-                    "The pooled pre-treatment placebo was not estimated "
-                    "because these requested horizons are unsupported: "
-                    f"{unsupported_pre}.",
-                    stacklevel=2,
+                    unsupported=unsupported_pre,
                 )
             for method in resolved_pre_aggregations:
                 if method == "pooled":
@@ -3390,47 +3426,14 @@ class DRLPDID:
                 "post [pooled]" if self._automatic_aggregates
                 else f"ATT pooled [{lo},{hi}]"
             )
-            fit_p = self._fit_pooled_window(
-                df, outcome, unit, time, requested, "post",
-                stack_controls, stack_user_covariates, ps_controls, or_controls,
-                compute_influence, inference_cluster=inference_cluster,
+            append_pooled_summary(
+                term, "post", requested, stack_controls, ps_controls, or_controls,
             )
-            est_p = float(fit_p["estimate"]) if fit_p is not None else np.nan
-            if not np.isfinite(est_p):
-                scalar_missing_horizons = requested
-                warnings.warn(
-                    "The pooled post-window ATT was not estimated: no identified "
-                    f"common sample for horizons {requested}.",
-                    stacklevel=2,
+            if term in failed_aggregates:
+                scalar_missing_horizons.extend(
+                    h for h in requested
+                    if h not in by_h.index or not np.isfinite(by_h.loc[h, "estimate"])
                 )
-            else:
-                se_p = float(fit_p["se"]) if compute_influence else np.nan
-                scalar_specs[term] = (requested, "pooled")
-                if compute_influence and "psi_by_cluster" in fit_p:
-                    psi_by_scalar[term] = fit_p["psi_by_cluster"].reindex(
-                        cluster_universe, fill_value=0.0
-                    )
-                inference_p = analytic_cluster_inference(
-                    est_p, se_p, self.alpha,
-                    int(fit_p.get("n_inference_clusters", 0)),
-                )
-                scalar_rows.append({
-                    "term": term,
-                    "window": "post",
-                    "aggregation": "pooled",
-                    "estimate": est_p,
-                    "se": se_p,
-                    **inference_p,
-                    "n_horizons": len(requested),
-                    "horizons": tuple(requested),
-                    "weights": None,
-                    "weight_basis": "joint_pooled_outcome_regression",
-                    "n_event_rows": int(fit_p.get("n_event_rows", 0)),
-                })
-                if fit_p.get("inference_unavailable_reason"):
-                    scalar_rows[-1]["inference_unavailable_reason"] = fit_p[
-                        "inference_unavailable_reason"
-                    ]
         if effective_policy_window is not None:
             lo, hi = effective_policy_window
             for method in resolved_post_aggregations:
@@ -3486,7 +3489,7 @@ class DRLPDID:
                 warnings.warn(message, UserWarning, stacklevel=2)
 
         metadata: dict = {
-            "package_version": "0.11.2",
+            "package_version": "0.11.3",
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3643,6 +3646,7 @@ class DRLPDID:
             "or_covariates": or_base_covariates,
             "unsupported_horizons": unsupported_horizons,
             "failed_horizons": failed_horizons,
+            "failed_aggregates": failed_aggregates,
             "inference_unavailable_horizons": inference_unavailable_horizons,
             "inference_unavailable_scalars": {
                 row["term"]: row["inference_unavailable_reason"]
@@ -3863,6 +3867,7 @@ class DRLPDID:
         bootstrap_draws = pd.DataFrame()
         unavailable_horizons = core["metadata"]["inference_unavailable_horizons"]
         unavailable_scalars = core["metadata"]["inference_unavailable_scalars"]
+        failed_aggregates = core["metadata"]["failed_aggregates"]
 
         if self.inference == "multiplier":
             rng = np.random.default_rng(self.seed)
@@ -3940,7 +3945,8 @@ class DRLPDID:
                 )
 
         bootstrap_scalars = [
-            term for term in scalars.get("term", ()) if term not in unavailable_scalars
+            row.term for row in scalars.itertuples(index=False)
+            if np.isfinite(row.estimate) and row.term not in unavailable_scalars
         ]
         bootstrap_has_target = (
             bool(bootstrap_scalars)
@@ -3951,7 +3957,8 @@ class DRLPDID:
             ).any()
         )
         if self.inference == "cluster_bootstrap" and (
-            bootstrap_has_target or not (unavailable_horizons or unavailable_scalars)
+            bootstrap_has_target
+            or not (unavailable_horizons or unavailable_scalars or failed_aggregates)
         ):
             rng = np.random.default_rng(self.seed)
             original = {

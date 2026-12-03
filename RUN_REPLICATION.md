@@ -1,6 +1,6 @@
 # Running replication files
 
-## 0.11.2 validation
+## Package validation
 
 From the repository root, run the complete test suite:
 

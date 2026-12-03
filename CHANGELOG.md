@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11.3
+
+- Refine the target solve when the initial analytic cluster sandwich fails
+  its componentwise residual check. The correction uses the same Jacobian
+  and keeps the rank, conditioning, and residual criteria.
+- Honor `horizon_failure_policy="continue"` when a pooled aggregate fails to
+  fit. Keep the event-study results and report the failed aggregate with its
+  reason.
+
 ## 0.11.2
 
 - Exact and approximate DR tilting use a centered weighted QR regression

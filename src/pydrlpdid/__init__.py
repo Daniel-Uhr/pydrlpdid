@@ -66,7 +66,7 @@ from ._errors import (DRLPDIDError, PanelValidationError, TreatmentValidationErr
                       SupportError, NuisanceConvergenceError, JacobianError,
                       InferenceError, ExperimentalFeatureError)
 
-__version__ = "0.11.2"
+__version__ = "0.11.3"
 
 __all__ = [
     "DRLPDID",

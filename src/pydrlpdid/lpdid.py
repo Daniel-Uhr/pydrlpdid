@@ -1705,7 +1705,7 @@ class _LPDIDEngine:
             label += " [non-absorbing]"
 
         metadata = {
-            "package_version": "0.11.2",
+            "package_version": "0.11.3",
             "estimator_identity": (
                 "dube_2025_lpdid_ra"
                 if self.target_estimand == "ra"

@@ -7,6 +7,7 @@ from scipy.optimize import brentq
 from scipy.special import softmax
 
 from pydrlpdid import DRLPDID
+from pydrlpdid._inference import stacked_influence
 from pydrlpdid.drlpdid import IPTConvergenceError, _compute_dr_improved
 
 
@@ -67,6 +68,33 @@ def fit_local(frame, penalty):
         ps_clip=None, ps_with_time_fe=True, ps_time_varying_slopes=False,
         compute_influence=True, balance_penalty=penalty, outcome_regression="wls",
     )
+
+
+def test_target_sandwich_refines_a_rejected_first_solve(monkeypatch):
+    jacobian = np.diag([2., 4.])
+    target = np.ones(2)
+    moments = np.array([[1., 4.], [-1., -4.]])
+    solve = np.linalg.solve
+    right_hand_sides = []
+
+    def solve_with_initial_roundoff(matrix, rhs):
+        solution = solve(matrix, rhs)
+        if rhs.ndim == 1:
+            right_hand_sides.append(rhs.copy())
+            if len(right_hand_sides) == 1:
+                # Make the first solve fail the componentwise certification.
+                solution[1] += 1e-11
+        return solution
+
+    monkeypatch.setattr(np.linalg, "solve", solve_with_initial_roundoff)
+    result = stacked_influence(
+        np.zeros(2), lambda _: moments, np.arange(2),
+        target_grad=lambda _: target, analytic_jacobian=jacobian,
+    )
+
+    assert len(right_hand_sides) == 2
+    np.testing.assert_allclose(result["psi"].ravel(), [-.75, .75], rtol=0, atol=1e-14)
+    np.testing.assert_allclose(result["covariance"], [[1.125]], rtol=0, atol=1e-14)
 
 
 @pytest.mark.parametrize("penalty", [0.0, 0.02])

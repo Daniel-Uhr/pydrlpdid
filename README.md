@@ -1,4 +1,4 @@
-# pydrlpdid 0.11.2
+# pydrlpdid 0.11.3
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -15,13 +15,13 @@ approximate balancing, and cluster-cross-fitted orthogonal scores.
 To install this version from GitHub:
 
 ```bash
-python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.2"
+python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.3"
 ```
 
 On Windows, `py -3.10` can be used to select Python 3.10 explicitly:
 
 ```powershell
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.2"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.3"
 ```
 
 Alternatively, clone the project and install it from the repository folder:
@@ -523,6 +523,12 @@ inference on a fitted estimate.
   by default. With `"continue"`, the failed horizon keeps a NaN estimate and
   `horizon_status="failed"`. The exception is recorded in
   `result.metadata["failed_horizons"]` and later horizons are attempted.
+- With `horizon_failure_policy="continue"`, a failed pooled pre- or
+  post-treatment fit leaves the event-study results available and retains a
+  row with `aggregate_status="failed"` and NaN estimates and intervals.
+  `result.aggregate("post", "pooled")` returns the requested post row with
+  `failure_type` and `failure_message`. See
+  `result.metadata["failed_aggregates"]` for all failed pooled summaries.
 - For `dr-ipt` and `dr-ab-ipt`, with either WLS or OLS, a fitted horizon whose
   inference fails a numerical or support check retains its estimate with
   `horizon_status="point_only"`. Its standard error, p-value and confidence

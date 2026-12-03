@@ -531,6 +531,9 @@ class EventStudyResults:
         if unavailable_horizons:
             horizons = ", ".join(str(h) for h in sorted(unavailable_horizons))
             lines.append(f"Horizons with point estimates only: {horizons}")
+        if not self.scalars.empty:
+            for term, failure in self.metadata.get("failed_aggregates", {}).items():
+                lines.append(f"Aggregate unavailable: {term} ({failure['failure_type']})")
 
         id_w = 34
         header = (

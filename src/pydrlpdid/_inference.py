@@ -121,6 +121,28 @@ def _equilibrate_jacobian(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, n
     return balanced, left, right
 
 
+def _solve_equilibrated_target(A, balanced, left, right, target):
+    """Solve A.T @ v = target and certify the solution in the original system."""
+    transpose = A.T
+    absolute_transpose = np.abs(transpose)
+    absolute_target = np.abs(target)
+    tolerance = 100 * np.finfo(float).eps
+    v = left * np.linalg.solve(balanced.T, right * target)
+    max_refinements = 3
+    for refinements in range(max_refinements + 1):
+        residual = target - transpose @ v
+        reference = absolute_transpose @ np.abs(v) + absolute_target
+        if not (np.isfinite(v).all() and np.isfinite(residual).all() and np.isfinite(reference).all()):
+            break
+        if np.all(np.abs(residual) <= tolerance * reference):
+            return v
+        if refinements < max_refinements:
+            # Correct the residual in the original coordinates using the same
+            # scaled system. This retains the original componentwise check.
+            v += left * np.linalg.solve(balanced.T, right * residual)
+    raise JacobianError("The equilibrated solve did not reproduce the target derivative.")
+
+
 def stacked_influence(
     theta_hat: np.ndarray,
     moments_obs_func,
@@ -240,16 +262,11 @@ def stacked_influence(
 
     g = np.asarray(target_grad(theta_hat), dtype=float).reshape(-1, 1)
     if analytic:
-        v = (left[:, None] * np.linalg.solve(checked.T, right[:, None] * g)).reshape(-1)
-        reference = np.abs(A.T) @ np.abs(v) + np.abs(g.reshape(-1))
-        if (
-            not np.all(np.isfinite(v))
-            or not np.all(np.isfinite(reference))
-            or np.any(np.abs(A.T @ v - g.reshape(-1)) > 100 * np.finfo(float).eps * reference)
-        ):
-            error = JacobianError("The equilibrated solve did not reproduce the target derivative.")
+        try:
+            v = _solve_equilibrated_target(A, checked, left, right, g[:, 0])
+        except JacobianError as error:
             error.diagnostics = details
-            raise error
+            raise
     else:
         v = (Ainv.T @ g).reshape(-1)
     psi_obs = -(m_i @ v) / n

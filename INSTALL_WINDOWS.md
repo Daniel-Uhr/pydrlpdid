@@ -6,7 +6,7 @@ With Python 3.10 selected through the Windows Python launcher:
 
 ```powershell
 py -3.10 -m pip install --upgrade pip
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.2"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.3"
 ```
 
 The package supports Python 3.9 or later. Replace `-3.10` with the desired
@@ -38,7 +38,7 @@ Verify the installation:
 py -3.10 -c "import pydrlpdid; from pydrlpdid import DRLPDID, LPDID; print(pydrlpdid.__version__); print(pydrlpdid.__file__)"
 ```
 
-The version reported for the installation above should be `0.11.2`.
+The version reported for the installation above should be `0.11.3`.
 `EfficientDRLPDID` is available through `pyFCDSB` 0.0.2. See the
 [0.11.1 migration guide](MIGRATION_0.11.1.md).
 
@@ -52,9 +52,9 @@ py -3.10 -m pytest -q
 ## Installing a downloaded wheel
 
 A wheel command works only when the `.whl` file actually exists in the current
-folder. Open PowerShell in the folder containing the local 0.11.2 wheel and
+folder. Open PowerShell in the folder containing the 0.11.3 wheel and
 run the following command.
 
 ```powershell
-py -3.10 -m pip install .\pydrlpdid-0.11.2-py3-none-any.whl
+py -3.10 -m pip install .\pydrlpdid-0.11.3-py3-none-any.whl
 ```
