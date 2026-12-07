@@ -1,4 +1,4 @@
-# pydrlpdid 0.12.0
+# pydrlpdid 0.12.1
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -12,17 +12,17 @@ approximate balancing, and cluster-cross-fitted orthogonal scores.
 
 ## Install
 
-To install the 0.12.0 source in the current directory, run `python -m pip install .`.
+To install the 0.12.1 source in the current directory, run `python -m pip install .`.
 Install the tagged GitHub release with
 
 ```bash
-python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.0"
+python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.1"
 ```
 
 On Windows, `py -3.10` can be used to select Python 3.10 explicitly:
 
 ```powershell
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.0"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.1"
 ```
 
 Alternatively, clone the project and install it from the repository folder:
@@ -383,7 +383,7 @@ augmented = DRLPDID(
 `dr-crossfit` accepts scikit-learn-compatible learner templates. The package
 deep-copies each template within each fold, fits the propensity on the training
 risk set, fits the outcome model on training clean controls only, and evaluates
-the Chang (2020) panel score out of fold. Install the optional reference learner
+the chosen DR contrast using out-of-fold predictions. Install the optional reference learner
 dependency with `python -m pip install -e ".[crossfit]"`, or provide compatible
 learners from another library.
 
@@ -396,13 +396,26 @@ including the date of an eligible re-entry.
 | `"cohort_fe"` (default) | Entry-date indicators, as in earlier releases |
 | `"cohort_interacted"` | Entry-date indicators and their interactions with the propensity covariates |
 | `"pooled"` | The propensity design uses the supplied covariates with no automatic entry-date indicators or interactions |
+| `"adaptive"` | Chooses among the three bases and the named `ps_candidates` inside grouped inner validation |
 
 The setting supplies features to the learner. With a nonlinear learner, the
 entry-date indicators can already allow relationships to vary by date. Use
 `or_slope_structure="calendar_interacted"` to opt into outcome interactions
-separately from the default outcome basis with calendar indicators. The
-estimator evaluates the Chang (2020) score with its own event-share
-normalization. Passing `dr_normalization` to `dr-crossfit` raises an error.
+separately from the default outcome basis with calendar indicators.
+
+The default `dr_normalization="global"` retains the Chang (2020) panel
+score. With `dr_normalization="cohort"`, DR-CrossFit subtracts the
+odds-weighted control mean of the residual outcome change from the entrant
+mean within each cohort. In each cohort the control weights sum to one.
+The horizon effect averages the contrasts using observed eligible-entrant
+shares. The default `cohort_share_inference="estimated"` includes variation
+in those shares in the influence function. Set
+`cohort_share_inference="fixed"` to condition inference on the observed
+shares. Both choices produce the same point estimate. With CR1, the
+reference moment dimension is one control ratio per cohort plus one
+aggregate moment for estimated shares, or two residual means per cohort
+for fixed shares. Use `small_sample_correction="none"` for the unscaled
+cluster covariance.
 
 ```python
 from sklearn.ensemble import HistGradientBoostingClassifier
@@ -433,6 +446,9 @@ An explicit integer `cross_fit_seed` is required. The fold member is the
 declared inference cluster (`state` above), or the
 physical panel unit when `cluster=None`. One allocation is frozen before
 nuisance fitting and reused for every horizon; rows are never split locally.
+To replay a prespecified partition, supply `fit(..., cross_fit_fold="fold")`
+with zero-based integer labels constant within the original inference
+cluster. Every specified fold must be represented in the input panel.
 The point functional remains doubly robust. Root-cluster DML inference requires
 both nuisance estimates to obey the stated consistency and product-rate
 conditions; cross-fitting alone does not provide uniformly valid inference
@@ -492,9 +508,13 @@ Propensity candidates are scored by log loss. Outcome candidates are scored by
 mean squared prediction error among controls. The winner for each role is
 refitted on the corresponding outer training complement. Candidate settings
 must be specified independently of the outer held-out predictions.
-All candidates for a role use the same feature basis within each split.
-Specify the propensity and outcome calendar bases when constructing the
-estimator.
+With a fixed propensity specification, all its candidates share the same
+feature basis. With `propensity_score="adaptive"`, inner validation ranks
+bases and learners by propensity log loss on common rows. The outcome basis
+is set independently and its candidates are ranked by prediction loss among
+controls. Selection uses the outer training complement. Where an outer
+prediction date is missing from that complement, the affected cohort bases
+are ineligible and the audit records why.
 
 ```python
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
@@ -503,7 +523,8 @@ from pydrlpdid.learners import NaturalSplineRidge, make_ridge_logit
 
 result = DRLPDID(
     estimation_method="dr-crossfit",
-    propensity_score="cohort_interacted",
+    propensity_score="adaptive",
+    dr_normalization="cohort",
     or_slope_structure="calendar_interacted",
     inference="cluster",
     cross_fit_folds=3,
@@ -527,6 +548,9 @@ result = DRLPDID(
 
 `result.metadata["nuisance_diagnostics"][h]["cross_fit_inner_cv_by_fold"]`
 records choices, losses and validation support for horizon `h`. The grouped
+propensity audit also records the selected basis and each eligible basis's
+validation losses when using adaptive selection. Overlap and adequate
+first-stage fits still govern interpretation and inference. The grouped
 procedure targets retrospective comparisons at observed dates, including
 staggered adoption. A chronological forecast exercise needs time-ordered
 splits based on the last date used by each horizon-specific outcome and by

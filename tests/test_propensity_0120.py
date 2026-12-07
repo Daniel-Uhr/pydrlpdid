@@ -147,7 +147,8 @@ def test_exact_interacted_ipt_dr_agrees_with_ipt_on_nested_or():
     [
         ("ra", "propensity_score", "pooled"),
         ("ra", "dr_normalization", "cohort"),
-        ("dr-crossfit", "dr_normalization", "cohort"),
+        ("dr-crossfit", "dr_normalization", "unknown"),
+        ("dr-ipw", "propensity_score", "adaptive"),
         ("dr-crossfit", "propensity_score", "unknown"),
     ],
 )

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.12.1
+
+- Add opt-in cohort normalization for DR-CrossFit and conditional inference
+  with the observed cohort shares. The default global Chang score is unchanged.
+- Add adaptive choice of the propensity basis using common, cluster-grouped
+  inner validation samples and expose the choice and losses in fit diagnostics.
+- Accept a predeclared, cluster-constant outer fold column for reproducibility.
+
 ## 0.12.0
 
 - Expose three parametric propensity designs with cohort-interacted slopes as the default.

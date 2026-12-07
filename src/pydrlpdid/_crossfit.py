@@ -56,6 +56,21 @@ def assign_member_folds(
     return mapping, frozen
 
 
+def validate_member_folds(members: pd.Series, folds: pd.Series, n_folds: int):
+    """Validate an externally declared cluster-preserving outer partition."""
+    if members.isna().any():
+        raise ValueError("Cross-fitting member labels cannot be missing.")
+    if not folds.map(lambda value: isinstance(value, Integral) and not isinstance(value, bool)).all():
+        raise ValueError("cross_fit_fold must contain integer fold labels without missing values.")
+    if set(folds) != set(range(n_folds)):
+        raise ValueError("cross_fit_fold must use every label from 0 to cross_fit_folds - 1.")
+    groups = folds.groupby(members, sort=False, observed=True)
+    if not groups.nunique().eq(1).all():
+        raise ValueError("cross_fit_fold must be constant within each inference cluster.")
+    mapping = groups.first().astype(int)
+    return mapping, tuple((member, int(fold)) for member, fold in mapping.items())
+
+
 def nuisance_candidates(candidates: Any, *, role: str) -> Optional[dict[str, Any]]:
     """Validate and detach named templates for a single nuisance function."""
     if candidates is None:

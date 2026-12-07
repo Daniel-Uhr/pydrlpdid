@@ -67,6 +67,7 @@ from ._crossfit import (
     learner_parameters,
     nuisance_candidates,
     regression_prediction,
+    validate_member_folds,
 )
 
 
@@ -1238,6 +1239,52 @@ def _cohort_control_weights(local_sample, time, d, odds):
     return cohort, weights * treated_counts[cohort], weights
 
 
+def _crossfit_cohort_score(sample, unit, time, d, residual, odds, share_inference):
+    """Return the cohort contrast and orthogonal row scores at fitted nuisances."""
+    cohort, _, weights = _cohort_control_weights(sample, time, d, odds)
+    n_treated = np.bincount(cohort, weights=d)
+    if np.any(n_treated <= 0):
+        raise SupportError("Every retained cohort must contain entrants.")
+    q = n_treated / n_treated.sum()
+    mu1 = np.bincount(cohort, weights=d * residual) / n_treated
+    mu0 = np.bincount(cohort, weights=weights * residual)
+    effects = mu1 - mu0
+    estimate = float(q @ effects)
+    row_influence = q[cohort] * (
+        d * (residual - mu1[cohort]) / n_treated[cohort]
+        - weights * (residual - mu0[cohort])
+    )
+    if share_inference == "estimated":
+        row_influence += d * (effects[cohort] - estimate) / n_treated.sum()
+    if not np.isfinite(estimate) or not np.isfinite(row_influence).all():
+        raise SupportError("The cohort-normalized contrast or influence scores are nonfinite.")
+
+    controls = d == 0.0
+    control_cluster_weights = pd.DataFrame({
+        "cohort": cohort[controls],
+        "cluster": sample.loc[controls, unit].to_numpy(),
+        "weight": weights[controls],
+    }).groupby(["cohort", "cluster"], sort=False, observed=True).weight.sum()
+    max_share = control_cluster_weights.groupby(level="cohort").max()
+    eff_clusters = 1.0 / control_cluster_weights.pow(2).groupby(level="cohort").sum()
+    control_mass = np.bincount(cohort, weights=(1.0 - d) * odds)
+    details = {
+        label: {
+            "n_entrants": int(n_treated[g]),
+            "entrant_share": float(q[g]),
+            "estimate": float(effects[g]),
+            "control_odds_mass": float(control_mass[g]),
+            "max_control_cluster_share": float(max_share.loc[g]),
+            "effective_control_clusters": float(eff_clusters.loc[g]),
+        }
+        for g, label in enumerate(pd.unique(sample[time]))
+    }
+    # Fixed shares aggregate two estimated residual means per cohort. Estimated
+    # shares admit one aggregate treated moment and one control ratio per cohort.
+    n_moments = len(q) + 1 if share_inference == "estimated" else 2 * len(q)
+    return estimate, row_influence, n_moments, details
+
+
 def _cohort_score_inference(
     result, local_sample, unit, panel_unit, time, d, residual, odds, fit_ps,
     *, fit_or=None, weighted_or=False, balance_penalty=0.0,
@@ -2043,6 +2090,8 @@ def _select_crossfit_candidate(
     add_time_fe: bool = True,
     time_varying_slopes: bool = False,
     pscore_trim: Optional[float] = None,
+    fold_partition: Optional[tuple] = None,
+    restrict_validation_dates: bool = False,
 ) -> tuple:
     """Tune one nuisance using only rows from the outer training complement."""
     if role not in {"propensity", "outcome"}:
@@ -2050,9 +2099,11 @@ def _select_crossfit_candidate(
     candidates = nuisance_candidates(candidates, role=role)
     if candidates is None:
         raise ValueError(f"Inner {role} CV requires named candidates.")
-    mapping, assignment = assign_inner_member_folds(
-        training_sample[unit], training_sample["D_local"], n_folds, seed
-    )
+    if fold_partition is None:
+        fold_partition = assign_inner_member_folds(
+            training_sample[unit], training_sample["D_local"], n_folds, seed
+        )
+    mapping, assignment = fold_partition
     folds = training_sample[unit].map(mapping)
     if folds.isna().any():
         raise NuisanceConvergenceError(f"Inner {role} CV has missing cluster labels.")
@@ -2071,7 +2122,7 @@ def _select_crossfit_candidate(
         available = len(held)
         # An unrestricted year effect is only estimable in represented years.
         # Use the same evaluation rows for every candidate in the role.
-        if add_time_fe:
+        if add_time_fe or restrict_validation_dates:
             held = held.loc[held[time].isin(train[time])]
         support = {
             "fold": fold,
@@ -2147,6 +2198,75 @@ def _select_crossfit_candidate(
     return candidates[name], audit
 
 
+_CROSSFIT_PROPENSITY_BASES = {
+    "pooled": (False, False),
+    "cohort_fe": (True, False),
+    "cohort_interacted": (True, True),
+}
+
+
+def _select_crossfit_propensity_basis(
+    train: pd.DataFrame,
+    held_out: pd.DataFrame,
+    *,
+    unit: str,
+    time: str,
+    controls: List[str],
+    candidates,
+    n_folds: int,
+    seed: Optional[int],
+    pscore_trim: Optional[float],
+) -> tuple:
+    """Compare propensity learners and bases on common inner validation rows."""
+    fold_partition = assign_inner_member_folds(
+        train[unit], train["D_local"], n_folds, seed
+    )
+    # Cohort indicators require the outer prediction dates to be represented
+    # in training. This checks design labels without inspecting held-out D or Y.
+    represented = held_out[time].isin(train[time]).all()
+    fits = {}
+    audits = {}
+    failures = {}
+    for name, (with_fe, with_interactions) in _CROSSFIT_PROPENSITY_BASES.items():
+        if with_fe and not represented:
+            failures[name] = "An outer evaluation cohort is absent from outer training."
+            continue
+        try:
+            fits[name], audits[name] = _select_crossfit_candidate(
+                train, unit=unit, time=time, controls=controls, candidates=candidates,
+                n_folds=n_folds, seed=seed, role="propensity",
+                add_time_fe=with_fe, time_varying_slopes=with_interactions,
+                pscore_trim=pscore_trim, fold_partition=fold_partition,
+                restrict_validation_dates=represented,
+            )
+        except NuisanceConvergenceError as exc:
+            failures[name] = str(exc)
+    if not fits:
+        raise NuisanceConvergenceError(
+            f"All adaptive inner propensity specifications failed: {failures}."
+        )
+
+    # The common folds and date restriction imply identical validation rows.
+    # Check the realized fold summaries before ranking the alternatives.
+    compared_folds = [audit["folds"] for audit in audits.values()]
+    if any(folds != compared_folds[0] for folds in compared_folds[1:]):
+        raise RuntimeError("Adaptive propensity bases used different inner validation rows.")
+    losses = {name: audit["losses"][audit["selected"]] for name, audit in audits.items()}
+    selected_basis = min(losses, key=losses.get)
+    selected = audits[selected_basis]
+    return (
+        fits[selected_basis],
+        _CROSSFIT_PROPENSITY_BASES[selected_basis],
+        {
+            **selected,
+            "selected_basis": selected_basis,
+            "losses_by_basis": losses,
+            "basis_diagnostics": audits,
+            "basis_failures": failures,
+        },
+    )
+
+
 def _compute_dr_crossfit(
     local_sample: pd.DataFrame,
     unit: str,
@@ -2168,17 +2288,25 @@ def _compute_dr_crossfit(
     or_candidates=None,
     inner_cv_folds: int = 3,
     inner_cv_seed: Optional[int] = None,
+    adaptive_propensity: bool = False,
+    dr_normalization: str = "global",
+    cohort_share_inference: str = "estimated",
 ) -> dict:
-    """Cross-fitted Chang score on one pooled local-horizon stack.
+    """Cross-fitted DR score on one pooled local-horizon stack.
 
     Each held-out prediction is produced by a learner fitted on other
-    physical units (or other declared inference clusters).  The score is
-    normalized by the number of eligible event rows, while covariance first
+    physical units (or other declared inference clusters). Covariance first
     sums all dependent local-row contributions within ``unit``.
     """
     if fold_column not in local_sample:
         raise RuntimeError("The common cross-fit allocation is missing.")
-    sample = local_sample.reset_index(drop=True).copy()
+    if dr_normalization == "cohort":
+        sample = local_sample.sort_values(
+            [time, "D_local", panel_unit or unit], ascending=[True, False, True],
+            kind="stable", ignore_index=True,
+        )
+    else:
+        sample = local_sample.reset_index(drop=True).copy()
     y = sample["outcome_local"].to_numpy(dtype=float)
     d = sample["D_local"].to_numpy(dtype=float)
     folds = sample[fold_column].to_numpy(dtype=int)
@@ -2217,7 +2345,16 @@ def _compute_dr_crossfit(
 
         fold_seed = None if inner_cv_seed is None else inner_cv_seed + fold
         ps_template = ps_learner
-        if ps_candidates is not None:
+        ps_fold_fe = ps_with_time_fe
+        ps_fold_interactions = ps_time_varying_slopes
+        if adaptive_propensity:
+            ps_template, ps_basis, inner_cv["propensity"][fold] = _select_crossfit_propensity_basis(
+                train, held_out, unit=unit, time=time, controls=ps_controls,
+                candidates=ps_candidates, n_folds=inner_cv_folds, seed=fold_seed,
+                pscore_trim=pscore_trim,
+            )
+            ps_fold_fe, ps_fold_interactions = ps_basis
+        elif ps_candidates is not None:
             ps_template, inner_cv["propensity"][fold] = _select_crossfit_candidate(
                 train, unit=unit, time=time, controls=ps_controls, candidates=ps_candidates,
                 n_folds=inner_cv_folds, seed=fold_seed, role="propensity", pscore_trim=pscore_trim,
@@ -2249,8 +2386,8 @@ def _compute_dr_crossfit(
             response="D_local",
             time=time,
             controls=ps_controls,
-            add_time_fe=ps_with_time_fe,
-            time_varying_slopes=ps_time_varying_slopes,
+            add_time_fe=ps_fold_fe,
+            time_varying_slopes=ps_fold_interactions,
         )
         ps_retained[fold], ps_dropped[fold] = retained, dropped
         ps_model = fresh_learner(ps_template, role="propensity", fold=fold)
@@ -2328,11 +2465,18 @@ def _compute_dr_crossfit(
             "chosen classifier reaches a probability boundary."
         )
 
-    event_count = float(d.sum())
     odds = p_oof / (1.0 - p_oof)
-    score_numerator = (d - (1.0 - d) * odds) * (y - m_oof)
-    estimate = float(score_numerator.sum() / event_count)
-    row_influence = (score_numerator - d * estimate) / event_count
+    residual = y - m_oof
+    n_moments = 1
+    if dr_normalization == "cohort":
+        estimate, row_influence, n_moments, cohort_details = _crossfit_cohort_score(
+            sample, unit, time, d, residual, odds, cohort_share_inference,
+        )
+    else:
+        event_count = float(d.sum())
+        score_numerator = (d - (1.0 - d) * odds) * residual
+        estimate = float(score_numerator.sum() / event_count)
+        row_influence = (score_numerator - d * estimate) / event_count
     psi = pd.Series(row_influence).groupby(sample[unit], sort=False).sum()
     psi_unit = pd.Series(row_influence).groupby(
         sample[panel_unit or unit], sort=False
@@ -2358,6 +2502,13 @@ def _compute_dr_crossfit(
         "cross_fit_score": "chang_panel_case_1",
         "cross_fit_normalization": "eligible_event_rows",
     }
+    if dr_normalization == "cohort":
+        diagnostics.update({
+            "cross_fit_score": "cohort_normalized_dr",
+            "cross_fit_normalization": "cohort_control_odds",
+            "cross_fit_cohort_share_inference": cohort_share_inference,
+            "cross_fit_cohort_diagnostics": cohort_details,
+        })
     if ps_candidates is not None or or_candidates is not None:
         diagnostics["cross_fit_inner_cv_by_fold"] = inner_cv
     if or_candidates is not None:
@@ -2365,7 +2516,7 @@ def _compute_dr_crossfit(
     result = {
         "estimate": estimate,
         "se": se_from_influence(psi.to_numpy()) if compute_influence else np.nan,
-        "n_moment_parameters": 1,
+        "n_moment_parameters": n_moments,
         "n_inference_rows": int(n),
         "n_inference_clusters": int(sample[unit].nunique()),
         **diagnostics,
@@ -2402,7 +2553,12 @@ class DRLPDID:
     outcome slopes. Other outcome slope choices remain independent of
     the propensity specification.
     Cross-fitting accepts the same propensity basis choices, defaults to
-    "cohort_fe", and uses the Chang score for every basis.
+    "cohort_fe", and uses the Chang score with global normalization by default.
+    Set ``propensity_score="adaptive"`` with named propensity candidates to
+    select the basis and learner inside each outer cluster fold.
+    Set ``dr_normalization="cohort"`` for the within-cohort DR contrast.
+    Its inference includes estimated entrant shares by default, or conditions
+    on the observed shares with ``cohort_share_inference="fixed"``.
     ``pre_window`` and ``post_window`` follow the public ``diff-diff`` LP-DiD
     convention and default to 2 and 0. Passing both as ``None`` evaluates the
     largest data-supported event-time grid. ``horizons=(min_h, max_h)``
@@ -2442,6 +2598,7 @@ class DRLPDID:
         seed: Optional[int] = None,
         propensity_score: Optional[str] = None,
         dr_normalization: Optional[str] = None,
+        cohort_share_inference: Optional[str] = None,
         or_slope_structure: Optional[str] = None,
         history_policy: str = "diff_diff",
         left_censoring: str = "keep_as_control_after_L",
@@ -2496,29 +2653,42 @@ class DRLPDID:
         self._family, self._ps_method = methods[em]
         parametric_propensity = self._family in {"ipw", "dr"}
         crossfit_method = self._family == "crossfit"
-        if not parametric_propensity and dr_normalization is not None:
+        if not (parametric_propensity or crossfit_method) and dr_normalization is not None:
             raise ValueError(
-                "dr_normalization is available only for parametric propensity-based methods."
+                "dr_normalization is available only for propensity-based methods."
             )
         self.propensity_score = None
         self.dr_normalization = None
+        self.cohort_share_inference = None
         if parametric_propensity or crossfit_method:
             default_propensity = "cohort_interacted" if parametric_propensity else "cohort_fe"
             self.propensity_score = (
                 default_propensity if propensity_score is None else str(propensity_score).strip().lower()
             )
-            if self.propensity_score not in {"cohort_interacted", "cohort_fe", "pooled"}:
+            bases = {"cohort_interacted", "cohort_fe", "pooled"}
+            if crossfit_method:
+                bases.add("adaptive")
+            if self.propensity_score not in bases:
                 raise ValueError(
-                    "propensity_score must be 'cohort_interacted', 'cohort_fe', or 'pooled'."
+                    f"propensity_score must be one of {sorted(bases)} for {em!r}."
                 )
         elif propensity_score is not None:
             raise ValueError("propensity_score is available only for propensity-based methods.")
-        if parametric_propensity:
+        if parametric_propensity or crossfit_method:
+            default_normalization = "cohort" if parametric_propensity else "global"
             self.dr_normalization = (
-                "cohort" if dr_normalization is None else str(dr_normalization).strip().lower()
+                default_normalization if dr_normalization is None else str(dr_normalization).strip().lower()
             )
             if self.dr_normalization not in {"cohort", "global"}:
                 raise ValueError("dr_normalization must be 'cohort' or 'global'.")
+        if crossfit_method and self.dr_normalization == "cohort":
+            self.cohort_share_inference = (
+                "estimated" if cohort_share_inference is None else str(cohort_share_inference).strip().lower()
+            )
+            if self.cohort_share_inference not in {"estimated", "fixed"}:
+                raise ValueError("cohort_share_inference must be 'estimated' or 'fixed'.")
+        elif cohort_share_inference is not None:
+            raise ValueError("cohort_share_inference requires DR-CrossFit with dr_normalization='cohort'.")
         self.outcome_regression = None
         if em in {"dr-ipt", "dr-ab-ipt"}:
             self.outcome_regression = (
@@ -2596,6 +2766,8 @@ class DRLPDID:
         self.or_candidates = None
         self.inner_cv_folds = None
         if crossfit_method:
+            if self.propensity_score == "adaptive" and ps_candidates is None:
+                raise ValueError("propensity_score='adaptive' requires named ps_candidates.")
             if (ps_learner is None and ps_candidates is None) or (or_learner is None and or_candidates is None):
                 raise ValueError(
                     "estimation_method='dr-crossfit' requires explicit "
@@ -2927,6 +3099,10 @@ class DRLPDID:
                 "'cluster_bootstrap'."
             )
         if self.inference == "cluster_bootstrap":
+            if self.cohort_share_inference == "fixed":
+                raise ValueError(
+                    "Fixed cohort-share inference requires inference='cluster' or 'multiplier'."
+                )
             if self.inner_cv_folds is not None:
                 raise ValueError(
                     "Nested cross-fitting with candidate tuning requires inference='cluster' "
@@ -3137,6 +3313,9 @@ class DRLPDID:
                 or_candidates=self.or_candidates,
                 inner_cv_folds=self.inner_cv_folds or 3,
                 inner_cv_seed=self.cross_fit_seed,
+                adaptive_propensity=self.propensity_score == "adaptive",
+                dr_normalization=self.dr_normalization,
+                cohort_share_inference=self.cohort_share_inference,
             )
         elif self._ps_method == "generic":
             result = _compute_dr_generic(
@@ -3245,6 +3424,7 @@ class DRLPDID:
         _absorbed_columns: Optional[List[str]] = None,
         _pooled_pre_horizons: Optional[List[int]] = None,
         _pooled_post_horizons: Optional[List[int]] = None,
+        _cross_fit_fold: Optional[str] = None,
     ) -> dict:
         n_change_lags = (
             self.n_lagged_outcome_changes
@@ -3286,11 +3466,14 @@ class DRLPDID:
         cross_fit_assignment = None
         cross_fit_fold_counts = None
         if self._family == "crossfit":
-            fold_map, cross_fit_assignment = assign_member_folds(
-                df[inference_cluster].tolist(),
-                self.cross_fit_folds,
-                self.cross_fit_seed,
-            )
+            if _cross_fit_fold is None:
+                fold_map, cross_fit_assignment = assign_member_folds(
+                    df[inference_cluster], self.cross_fit_folds, self.cross_fit_seed
+                )
+            else:
+                fold_map, cross_fit_assignment = validate_member_folds(
+                    df[inference_cluster], df[_cross_fit_fold], self.cross_fit_folds
+                )
             df["_dr_crossfit_fold"] = df[inference_cluster].map(fold_map)
             if df["_dr_crossfit_fold"].isna().any():
                 raise RuntimeError("Cross-fit fold assignment failed for a cluster.")
@@ -3882,6 +4065,8 @@ class DRLPDID:
             ),
             "cross_fit_fold_counts": cross_fit_fold_counts,
             "cross_fit_fold_assignment": cross_fit_assignment,
+            "cross_fit_fold_column": _cross_fit_fold,
+            "cohort_share_inference": self.cohort_share_inference,
             "inner_cv_folds": self.inner_cv_folds,
             "ps_candidates": (
                 {name: learner_parameters(template) for name, template in self.ps_candidates.items()}
@@ -4042,6 +4227,7 @@ class DRLPDID:
         first_treat: Optional[str] = None,
         ps_covariates: Optional[List[str]] = None,
         or_covariates: Optional[List[str]] = None,
+        cross_fit_fold: Optional[str] = None,
     ) -> DRLPDIDResults:
         """Fit the DR-LP-DiD estimator.
 
@@ -4080,6 +4266,10 @@ class DRLPDID:
         ps_covariates, or_covariates : list of str, optional
             Advanced overrides for the propensity-score and outcome-regression
             bases. When omitted, each falls back to ``covariates``.
+        cross_fit_fold : str, optional
+            Column with a predeclared outer fold for DR-CrossFit. The integer
+            labels must range from 0 to ``cross_fit_folds - 1`` and be constant
+            within the original inference cluster across all dates.
 
         Returns
         -------
@@ -4094,6 +4284,12 @@ class DRLPDID:
             )
         if only_event and only_pooled:
             raise ValueError("only_event and only_pooled cannot both be True.")
+        if cross_fit_fold is not None:
+            if self._family != "crossfit" or self.inference == "cluster_bootstrap":
+                raise ValueError("cross_fit_fold requires DR-CrossFit with cluster or multiplier inference.")
+            if cross_fit_fold == "_dr_crossfit_fold":
+                raise ValueError("Use a different name for the input cross_fit_fold column.")
+            check_columns(data, [cross_fit_fold])
         for name, value in (("ylags", ylags), ("dylags", dylags)):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer.")
@@ -4188,6 +4384,7 @@ class DRLPDID:
             _absorbed_columns=absorb,
             _pooled_pre_horizons=pooled_pre_horizons,
             _pooled_post_horizons=pooled_post_horizons,
+            _cross_fit_fold=cross_fit_fold,
         )
         event_df = core["event_study"].copy()
         scalars = core["scalars"].copy()

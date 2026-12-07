@@ -358,7 +358,7 @@ class NestedCrossFitTests(unittest.TestCase):
                     )
 
                 self.assertEqual(fit.metadata["propensity_score"], propensity)
-                self.assertIsNone(fit.metadata["dr_normalization"])
+                self.assertEqual(fit.metadata["dr_normalization"], "global")
                 self.assertEqual(observed, {("D_local", True), ("D_local", False), ("outcome_local", False)})
                 self.assertTrue(np.isfinite(fit.event_study.set_index("horizon").loc[0, "estimate"]))
 
