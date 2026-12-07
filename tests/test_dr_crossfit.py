@@ -208,6 +208,22 @@ class CrossFitScoreTests(unittest.TestCase):
             self.assertGreaterEqual(diagnostics["propensity_min"], 0.01)
             self.assertLessEqual(diagnostics["propensity_max"], 0.99)
 
+    def test_default_propensity_matches_explicit_cohort_fixed_effects(self):
+        data = absorbing_panel(n_per_group=25)
+        settings = dict(
+            estimation_method="dr-crossfit", horizons=(-2, 2), cluster="state",
+            cross_fit_folds=3, cross_fit_seed=419, ps_learner=SimpleLogit(),
+            or_learner=LinearRegressor(), pscore_trim=0.01, inference="cluster",
+        )
+        fit_args = dict(outcome="y", unit="id", time="time", first_treat="g", covariates=["x"])
+        implicit = DRLPDID(**settings).fit(data, **fit_args)
+        explicit = DRLPDID(propensity_score="cohort_fe", **settings).fit(data, **fit_args)
+
+        self.assertEqual(implicit.metadata["propensity_score"], "cohort_fe")
+        self.assertEqual(implicit.metadata["cross_fit_fold_assignment"], explicit.metadata["cross_fit_fold_assignment"])
+        for field in ("event_study", "cluster_influence_functions", "event_study_vcov"):
+            pd.testing.assert_frame_equal(getattr(implicit, field), getattr(explicit, field), check_exact=True)
+
     def test_multiplier_reuses_orthogonal_cluster_score(self):
         df = absorbing_panel(seed=812)
         common = dict(
@@ -288,6 +304,64 @@ class CrossFitScoreTests(unittest.TestCase):
 
 
 class NestedCrossFitTests(unittest.TestCase):
+    def test_public_propensity_features_reach_inner_and_outer_designs(self):
+        data = absorbing_panel(n_per_group=25).assign(z=lambda frame: frame["x"] ** 2)
+        build_design = drlpdid._crossfit_design
+        select_candidate = drlpdid._select_crossfit_candidate
+        for propensity in ("cohort_fe", "cohort_interacted", "pooled"):
+            with self.subTest(propensity=propensity):
+                inner = False
+                observed = set()
+
+                def record_candidate(*args, **kwargs):
+                    nonlocal inner
+                    inner = True
+                    try:
+                        return select_candidate(*args, **kwargs)
+                    finally:
+                        inner = False
+
+                def record_design(training, evaluation, **kwargs):
+                    result = build_design(training, evaluation, **kwargs)
+                    response = kwargs["response"]
+                    observed.add((response, inner))
+                    rows = pd.concat((training, evaluation), ignore_index=True)
+                    calendar = pd.get_dummies(rows["time"], dtype=float).to_numpy()
+                    if response == "outcome_local":
+                        expected = np.column_stack((calendar, calendar * rows[["z"]].to_numpy()))
+                    else:
+                        x = rows[["x"]].to_numpy()
+                        if propensity == "pooled":
+                            expected = np.column_stack((np.ones(len(rows)), x))
+                        elif propensity == "cohort_fe":
+                            expected = np.column_stack((calendar, x))
+                        else:
+                            expected = np.column_stack((calendar, calendar * x))
+                    actual = np.vstack((result[1], result[2]))
+                    self.assertEqual(actual.shape, expected.shape)
+                    coefficients = np.linalg.lstsq(actual, expected, rcond=None)[0]
+                    np.testing.assert_allclose(actual @ coefficients, expected, atol=1e-10, rtol=0)
+                    return result
+
+                with patch.object(drlpdid, "_crossfit_design", side_effect=record_design), patch.object(
+                    drlpdid, "_select_crossfit_candidate", side_effect=record_candidate
+                ):
+                    fit = DRLPDID(
+                        estimation_method="dr-crossfit", propensity_score=propensity,
+                        or_slope_structure="calendar_interacted", pre_window=1, post_window=0,
+                        control_group="never_treated", cluster="state", cross_fit_folds=3,
+                        cross_fit_seed=419, ps_candidates={"logit": SimpleLogit()},
+                        or_learner=LinearRegressor(), inner_cv_folds=2, pscore_trim=0.01,
+                    ).fit(
+                        data, outcome="y", unit="id", time="time", first_treat="g",
+                        ps_covariates=["x"], or_covariates=["z"], only_event=True,
+                    )
+
+                self.assertEqual(fit.metadata["propensity_score"], propensity)
+                self.assertIsNone(fit.metadata["dr_normalization"])
+                self.assertEqual(observed, {("D_local", True), ("D_local", False), ("outcome_local", False)})
+                self.assertTrue(np.isfinite(fit.event_study.set_index("horizon").loc[0, "estimate"]))
+
     def test_candidate_selection_uses_only_outer_training_clusters(self):
         local = pd.DataFrame(
             [(cluster, year, treated, 0.0, cluster % 3)
@@ -343,6 +417,25 @@ class NestedCrossFitTests(unittest.TestCase):
                 train, unit="cluster", time="year", controls=[], candidates={"mean": MeanClassifier()},
                 n_folds=2, seed=91, role="propensity",
             )
+
+    def test_pooled_inner_propensity_scores_validation_rows_from_unseen_years(self):
+        train = pd.DataFrame(
+            [(cluster, year, treated) for cluster in range(12) for year in (1, 2) for treated in (0, 1)]
+            + [(0, 3, 0), (0, 3, 1)],
+            columns=["cluster", "year", "D_local"],
+        )
+        options = dict(
+            unit="cluster", time="year", controls=[], candidates={"mean": MeanClassifier()},
+            n_folds=2, seed=71, role="propensity",
+        )
+        _, fixed_effects = drlpdid._select_crossfit_candidate(train, add_time_fe=True, **options)
+        _, pooled = drlpdid._select_crossfit_candidate(train, add_time_fe=False, **options)
+
+        self.assertEqual(fixed_effects["fold_assignment"], pooled["fold_assignment"])
+        self.assertEqual(fixed_effects["available_validation_rows"], len(train))
+        self.assertEqual(pooled["available_validation_rows"], len(train))
+        self.assertEqual(fixed_effects["scored_rows"], len(train) - 2)
+        self.assertEqual(pooled["scored_rows"], len(train))
 
     def test_inner_outcome_validation_counts_only_controls_in_supported_years(self):
         train = pd.DataFrame(

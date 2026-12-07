@@ -30,6 +30,8 @@ def fit_bacon(data, *, policy, post, inference="cluster"):
     return DRLPDID(
         estimation_method="ipt",
         horizons=(-2, post),
+        propensity_score="cohort_fe",
+        dr_normalization="global",
         horizon_failure_policy=policy,
         cluster="id",
         inference=inference,
@@ -195,6 +197,9 @@ def test_approximate_balance_estimates_the_bacon_h20_gap(bacon_panel, method):
         result = DRLPDID(
             estimation_method=method,
             horizons=(-2, 20),
+            propensity_score="cohort_fe",
+            dr_normalization="global",
+            or_slope_structure="common",
             balance_penalty=1e-3,
             cluster="id",
             history_policy="observed",

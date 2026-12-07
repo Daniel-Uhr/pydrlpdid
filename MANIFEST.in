@@ -3,4 +3,5 @@ include CHANGELOG.md
 include CITATION.cff
 include MIGRATION_0.11.0.md
 include MIGRATION_0.11.1.md
+include MIGRATION_0.12.0.md
 recursive-include theory *.md

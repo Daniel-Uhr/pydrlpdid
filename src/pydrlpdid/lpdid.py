@@ -1704,8 +1704,10 @@ class _LPDIDEngine:
         if self.nonabsorbing:
             label += " [non-absorbing]"
 
+        from . import __version__
+
         metadata = {
-            "package_version": "0.11.3",
+            "package_version": __version__,
             "estimator_identity": (
                 "dube_2025_lpdid_ra"
                 if self.target_estimand == "ra"

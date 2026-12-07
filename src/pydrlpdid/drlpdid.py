@@ -33,7 +33,7 @@ import pandas as pd
 import patsy
 import statsmodels.api as sm
 from scipy import optimize
-from scipy.special import expit
+from scipy.special import expit, logsumexp, softmax
 
 from ._errors import (
     NuisanceConvergenceError, JacobianError, InferenceError, SupportError,
@@ -191,11 +191,10 @@ def _restrict_to_treated_time_cells(
 ) -> pd.DataFrame:
     """Keep only time cells with both treated entrants and clean controls.
 
-    With saturated time-by-covariate propensity-score models, time cells that
-    contain only controls have no treated covariate moments to balance and can
-    create separation-like IPT problems. They also do not contribute to a
-    treated-entry ATT contrast. This restriction is therefore applied only to
-    propensity-score based estimators when ``ps_time_varying_slopes=True``.
+    A control-only time cell has no treated-entry contribution. It does not
+    have a finite separate propensity intercept or a local treated share.
+    This restriction is applied to propensity models with time dummies or
+    comparisons normalized within calendar cells.
     """
     if local_sample.empty:
         return local_sample.copy()
@@ -575,6 +574,7 @@ def _outcome_design(
     weights: Optional[np.ndarray] = None,
     add_time_fe: bool = True,
     time_varying_slopes: bool = False,
+    require_prediction_support: bool = False,
 ) -> tuple[LocalORResult, np.ndarray]:
     """Fit a full-rank control outcome regression on one local stack.
 
@@ -594,6 +594,13 @@ def _outcome_design(
     X, retained, dropped, _ = _full_rank_columns(
         X_full, X_df.columns, reference_matrix=X_full[control]
     )
+    if require_prediction_support and dropped:
+        _, full_columns, _, _ = _full_rank_columns(X_full, X_df.columns)
+        if len(full_columns) > len(retained):
+            raise SupportError(
+                "The outcome-regression design for treated entries extends "
+                "outside the linear span of clean controls."
+            )
     X0 = X[control]
     y0 = y[control]
     moment_exog = moment_params = None
@@ -688,6 +695,40 @@ class IPTConvergenceError(NuisanceConvergenceError):
     """Raised when IPT fails its numerical balancing conditions."""
 
 
+def _check_finite_logit_mle(X, d, dates=None):
+    """Detect strict or weak separation by its linear feasibility condition."""
+    if dates is None:
+        groups = [np.arange(len(d))]
+    else:
+        groups = pd.Series(dates).groupby(dates).indices.values()
+    for rows in groups:
+        local = X[rows]
+        scale = np.max(np.abs(local), axis=0)
+        active = scale > 0.0
+        standardized = local[:, active] / scale[active]
+        signed_design = (2.0 * d[rows] - 1.0)[:, None] * standardized
+        # On this compact box, strict positivity for at least one margin
+        # with every other margin nonnegative is precisely separation.
+        result = optimize.linprog(
+            -signed_design.sum(axis=0),
+            A_ub=-signed_design,
+            b_ub=np.zeros(len(rows)),
+            bounds=[(-1.0, 1.0)] * standardized.shape[1],
+            method="highs",
+            options={"primal_feasibility_tolerance": 1e-9, "dual_feasibility_tolerance": 1e-9},
+        )
+        if not result.success:
+            raise NuisanceConvergenceError(
+                f"The propensity-score separation check failed: {result.message}"
+            )
+        if -result.fun > 1e-7:
+            label = f" in calendar cell {dates[rows[0]]!r}" if dates is not None else ""
+            raise NuisanceConvergenceError(
+                f"The local logit has complete or quasi-complete separation{label}. "
+                "The unpenalized propensity score has no finite maximum likelihood estimate."
+            )
+
+
 def _fit_ps_logit(
     local_sample: pd.DataFrame,
     time: str,
@@ -695,6 +736,7 @@ def _fit_ps_logit(
     ps_clip: Tuple[float, float],
     add_time_fe: bool = False,
     time_varying_slopes: bool = False,
+    verify_finite_mle: bool = False,
 ) -> tuple:
     """Fit a local propensity score via maximum-likelihood logistic regression.
 
@@ -716,6 +758,9 @@ def _fit_ps_logit(
     d = np.asarray(y_mat, dtype=float).reshape(-1)
     X_full = np.asarray(X_df, dtype=float)
     X, retained, dropped, _ = _full_rank_columns(X_full, X_df.columns)
+    if verify_finite_mle and controls:
+        dates = local_sample[time].to_numpy() if add_time_fe and time_varying_slopes else None
+        _check_finite_logit_mle(X, d, dates)
     fit_glm = sm.GLM(d, X, family=sm.families.Binomial()).fit(disp=False)
     if (
         not bool(getattr(fit_glm, "converged", True))
@@ -742,6 +787,60 @@ def _fit_ps_logit(
         dropped_columns=dropped,
     )
     return fit, e_hat
+
+
+def _solve_profiled_interacted_tilting(X, d, dates, penalty, penalty_diagonal):
+    """Solve the same penalized score after profiling calendar intercepts."""
+    penalized = penalty_diagonal > 0.0
+    scale = np.sqrt(penalty_diagonal[penalized])
+    features = X[:, penalized] / scale
+    cells = []
+    n = len(d)
+    for rows in pd.Series(dates).groupby(dates).indices.values():
+        entrants = d[rows] == 1
+        n_treated = int(entrants.sum())
+        if n_treated == 0 or n_treated == len(rows):
+            raise SupportError("Regularized tilting requires both arms in each calendar cell.")
+        treated_mean = features[rows[entrants]].mean(axis=0)
+        controls = features[rows[~entrants]] - treated_mean
+        cells.append((rows, n_treated, treated_mean, controls))
+
+    def gradient(theta):
+        score = penalty * theta
+        for _, n_treated, _, controls in cells:
+            score = score + (n_treated / n) * (softmax(controls @ theta) @ controls)
+        return score
+
+    def hessian(theta):
+        derivative = np.eye(len(theta)) * penalty
+        for _, n_treated, _, controls in cells:
+            weight = softmax(controls @ theta)
+            centered_controls = controls - weight @ controls
+            derivative += (n_treated / n) * (
+                centered_controls.T @ (weight[:, None] * centered_controls)
+            )
+        return derivative
+
+    if scale.size:
+        root = optimize.least_squares(
+            gradient, np.zeros(scale.size), jac=hessian,
+            xtol=1e-13, ftol=1e-13, gtol=1e-13, max_nfev=5000,
+        )
+        theta = root.x
+    else:
+        theta = np.zeros(0)
+        root = optimize.OptimizeResult(success=True, message="Calendar-intercept root")
+
+    intercepts = np.empty(n)
+    for rows, n_treated, treated_mean, controls in cells:
+        intercepts[rows] = (
+            np.log(n_treated) - logsumexp(controls @ theta) - treated_mean @ theta
+        )
+    gamma = np.zeros(X.shape[1])
+    gamma[penalized] = theta / scale
+    gamma[~penalized] = np.linalg.lstsq(X[:, ~penalized], intercepts, rcond=None)[0]
+    root.x = gamma
+    return root
 
 
 def _fit_ps_ipt(
@@ -867,13 +966,20 @@ def _fit_ps_ipt(
             obj, x0=x0, jac=grad, method="L-BFGS-B",
             options={"gtol": 1e-10, "ftol": 1e-14, "maxiter": 5000},
         )
-    if not np.all(np.isfinite(opt.x)):
+    can_profile = penalty > 0.0 and add_time_fe and time_varying_slopes
+    if not np.all(np.isfinite(opt.x)) and not can_profile:
         raise IPTConvergenceError(
             f"Local IPT propensity estimation failed: {opt.message}"
         )
 
     gamma_hat = np.asarray(opt.x, dtype=float)
     penalized_score_error = float(np.max(np.abs(grad(gamma_hat))))
+    if can_profile and (not np.isfinite(penalized_score_error) or penalized_score_error > 1e-9):
+        opt = _solve_profiled_interacted_tilting(
+            X, d, local_sample[time].to_numpy(), penalty, penalty_diagonal,
+        )
+        gamma_hat = np.asarray(opt.x, dtype=float)
+        penalized_score_error = float(np.max(np.abs(grad(gamma_hat))))
     if not np.isfinite(penalized_score_error) or penalized_score_error > 1e-9:
         def score(gamma: np.ndarray) -> np.ndarray:
             return -grad(gamma)
@@ -959,6 +1065,7 @@ def _fit_or_ols_controls(
     controls: List[str],
     add_time_fe: bool = True,
     time_varying_slopes: bool = False,
+    require_prediction_support: bool = False,
 ) -> tuple:
     """OLS outcome regression on clean-control observations.
 
@@ -967,6 +1074,7 @@ def _fit_or_ols_controls(
     return _outcome_design(
         local_sample, time, controls, weights=None, add_time_fe=add_time_fe,
         time_varying_slopes=time_varying_slopes,
+        require_prediction_support=require_prediction_support,
     )
 
 
@@ -977,6 +1085,7 @@ def _fit_or_wls_controls(
     weights: np.ndarray,
     add_time_fe: bool = True,
     time_varying_slopes: bool = False,
+    require_prediction_support: bool = False,
 ) -> tuple:
     """Fit the clean-control outcome regression with the supplied tilting odds."""
     return _outcome_design(
@@ -986,6 +1095,7 @@ def _fit_or_wls_controls(
         weights=np.asarray(weights, dtype=float),
         add_time_fe=add_time_fe,
         time_varying_slopes=time_varying_slopes,
+        require_prediction_support=require_prediction_support,
     )
 
 
@@ -1117,6 +1227,129 @@ def _compute_ra(
     }
 
 
+def _cohort_control_weights(local_sample, time, d, odds):
+    """Return cohort-normalized weights on the scale of treated counts."""
+    cohort, labels = pd.factorize(local_sample[time], sort=False)
+    treated_counts = np.bincount(cohort, weights=d, minlength=len(labels))
+    control_mass = np.bincount(cohort, weights=(1.0 - d) * odds, minlength=len(labels))
+    if np.any(control_mass <= 0.0) or not np.isfinite(control_mass).all():
+        raise SupportError("A calendar cell has zero or non-finite control weight mass.")
+    weights = (1.0 - d) * odds / control_mass[cohort]
+    return cohort, weights * treated_counts[cohort], weights
+
+
+def _cohort_score_inference(
+    result, local_sample, unit, panel_unit, time, d, residual, odds, fit_ps,
+    *, fit_or=None, weighted_or=False, balance_penalty=0.0,
+):
+    """Sandwich for treated-share aggregation of local Hájek contrasts.
+
+    The target moment is D times the residual minus its cohort's weighted
+    control residual mean and the aggregate effect. Its empirical derivative
+    therefore includes variation in the treated cohort shares.
+    """
+    cohort, adjusted_odds, normalized_odds = _cohort_control_weights(local_sample, time, d, odds)
+    n = len(d)
+    n_cohorts = int(cohort.max()) + 1
+    treated = d == 1
+    if local_sample.loc[treated, unit].nunique() < 2:
+        return {**result, "inference_unavailable_reason": "insufficient_treated_clusters"}
+    control_cluster_mass = (
+        pd.DataFrame({"cluster": local_sample[unit], "odds": adjusted_odds})
+        .groupby("cluster", sort=False)["odds"].sum().to_numpy()
+    )
+    largest = int(np.argmax(control_cluster_mass))
+    other = np.delete(control_cluster_mass, largest).sum() / control_cluster_mass[largest]
+    if 1.0 + other == 1.0:
+        return {**result, "inference_unavailable_reason": "insufficient_effective_control_clusters"}
+
+    X = fit_ps.exog
+    gamma = fit_ps.params
+    logit = fit_ps.method == "logit"
+    if fit_or is None:
+        Z = np.empty((n, 0))
+    elif weighted_or:
+        Z = fit_or.moment_exog
+    else:
+        Z = _build_exog_from_fit(fit_or, local_sample)
+
+    pb, pg = Z.shape[1], X.shape[1]
+    gamma_slice = slice(pb, pb + pg)
+    means_slice = slice(pb + pg, pb + pg + n_cohorts)
+    control_odds = (1.0 - d) * odds
+    p = expit(X @ gamma)
+    or_weight = control_odds if weighted_or else 1.0 - d
+    ps_hessian_weight = p * (1.0 - p) if logit else control_odds
+
+    # All target-side moments are evaluated only at the fitted root. We can
+    # rescale each cohort control equation by its fitted total odds mass,
+    # an invertible change of moment scale with no effect on the sandwich.
+    cell_means = np.bincount(cohort, weights=normalized_odds * residual)
+    centered_control = residual - cell_means[cohort]
+    target = result["estimate"]
+    cohort_indicator = np.eye(n_cohorts)[cohort]
+    m_beta = (or_weight * residual)[:, None] * Z
+    if logit:
+        m_gamma = (d - p)[:, None] * X
+    else:
+        m_gamma = (d - control_odds)[:, None] * X
+
+    A = np.zeros((result["n_moment_parameters"], result["n_moment_parameters"]))
+    A[:pb, :pb] = -(Z.T @ (or_weight[:, None] * Z)) / n
+    if weighted_or:
+        A[:pb, gamma_slice] = Z.T @ ((control_odds * residual)[:, None] * X) / n
+    A[gamma_slice, gamma_slice] = -(X.T @ (ps_hessian_weight[:, None] * X)) / n
+    if balance_penalty > 0.0:
+        penalty_diagonal = np.asarray(fit_ps.penalty_diagonal, dtype=float)
+        centered_square = (X - X.mean(axis=0)) ** 2
+        penalty_rows = penalty_diagonal + (
+            centered_square - centered_square.mean(axis=0)
+        ) * (penalty_diagonal > 0.0)
+        m_gamma = m_gamma - balance_penalty * penalty_rows * gamma
+        A[gamma_slice, gamma_slice] -= balance_penalty * np.diag(penalty_diagonal)
+
+    m_cell_means = (normalized_odds * centered_control)[:, None] * cohort_indicator
+    m_tau = d * (centered_control - target)
+    A[means_slice, :pb] = -(cohort_indicator.T @ (normalized_odds[:, None] * Z)) / n
+    A[means_slice, gamma_slice] = cohort_indicator.T @ (m_cell_means.sum(axis=1)[:, None] * X) / n
+    A[means_slice, means_slice] = -np.diag(np.bincount(cohort, weights=normalized_odds)) / n
+    A[-1, :pb] = -(d @ Z) / n
+    A[-1, means_slice] = -np.bincount(cohort, weights=d) / n
+    A[-1, -1] = -d.mean()
+    moments = np.column_stack((m_beta, m_gamma, m_cell_means, m_tau))
+    contrast = np.zeros(len(A))
+    contrast[-1] = 1.0
+    # The analytic Jacobian and moments are computed above at the fitted
+    # root. stacked_influence never differentiates this evaluated callback.
+    theta_hat = np.r_[np.zeros(pb), gamma, cell_means, target]
+    try:
+        infl = stacked_influence(
+            theta_hat, lambda theta: moments, local_sample[unit].to_numpy(),
+            target_grad=lambda theta: contrast, analytic_jacobian=A,
+            unit_ids=local_sample[panel_unit or unit].to_numpy(),
+        )
+    except (JacobianError, np.linalg.LinAlgError) as error:
+        return {
+            **result,
+            "inference_unavailable_reason": "cohort_score_jacobian_unavailable",
+            "sandwich_jacobian_failure": str(error),
+            **{f"sandwich_{key}": value for key, value in getattr(error, "diagnostics", {}).items()},
+        }
+    psi = infl["psi"].reshape(-1)
+    se = se_from_influence(psi)
+    if not np.isfinite(se) or se == 0.0:
+        return {**result, "inference_unavailable_reason": "degenerate_cohort_score_influence",
+                **_sandwich_diagnostics(infl)}
+    return {
+        **result,
+        "se": se,
+        "psi_by_cluster": pd.Series(psi, index=pd.Index(infl["cluster_labels"]), dtype=float),
+        "psi_by_unit": pd.Series(infl["psi_by_unit"].reshape(-1),
+                                 index=pd.Index(infl["unit_labels"]), dtype=float),
+        **_sandwich_diagnostics(infl),
+    }
+
+
 def _compute_ipw(
     local_sample: pd.DataFrame,
     unit: str,
@@ -1129,6 +1362,7 @@ def _compute_ipw(
     compute_influence: bool,
     balance_penalty: float = 0.0,
     panel_unit: Optional[str] = None,
+    dr_normalization: str = "global",
 ) -> dict:
     """IPW ATT-h estimator.
 
@@ -1140,7 +1374,7 @@ def _compute_ipw(
     The propensity score is estimated by logistic regression (``'generic'``)
     or IPT (``'improved'``).
     """
-    if ps_with_time_fe:
+    if ps_with_time_fe or dr_normalization == "cohort":
         # A saturated time fixed effect is not finitely identified in a
         # calendar cell containing controls only. Such cells do not enter
         # the treated-entry ATT contrast and have population propensity zero.
@@ -1176,6 +1410,7 @@ def _compute_ipw(
             ps_clip,
             add_time_fe=ps_with_time_fe,
             time_varying_slopes=ps_time_varying_slopes,
+            verify_finite_mle=ps_time_varying_slopes or dr_normalization == "cohort",
         )
         X = np.asarray(fit_ps.exog, dtype=float)
         gamma_hat = np.asarray(fit_ps.params, dtype=float)
@@ -1185,7 +1420,10 @@ def _compute_ipw(
     # evaluated as exp(X gamma), avoiding hidden probability truncation.
     odds = _safe_exp(X @ gamma_hat)
     mu1_hat = float(np.mean(y[d == 1]))
-    lam = odds[d == 0]
+    adjusted_odds = odds
+    if dr_normalization == "cohort":
+        _, adjusted_odds, _ = _cohort_control_weights(local_sample, time, d, odds)
+    lam = adjusted_odds[d == 0]
     lam_sum = float(lam.sum())
     if lam_sum <= 1e-12:
         raise ValueError(
@@ -1202,9 +1440,10 @@ def _compute_ipw(
             if ps_method in {"improved", "approximate"}
             else {"ipt_balance_error": np.nan}
         ),
-        **_overlap_diagnostics(d, e_hat, odds),
+        **_overlap_diagnostics(d, e_hat, adjusted_odds),
     }
-    n_params = int(len(gamma_hat) + 2)
+    n_target = local_sample[time].nunique() + 1 if dr_normalization == "cohort" else 2
+    n_params = int(len(gamma_hat) + n_target)
 
     if not compute_influence:
         return {
@@ -1214,6 +1453,19 @@ def _compute_ipw(
             "n_inference_clusters": int(local_sample[unit].nunique()),
             **diagnostics,
         }
+
+    if dr_normalization == "cohort":
+        result = {
+            "estimate": tau_hat, "se": np.nan,
+            "n_moment_parameters": n_params,
+            "n_inference_rows": len(local_sample),
+            "n_inference_clusters": local_sample[unit].nunique(),
+            **diagnostics,
+        }
+        return _cohort_score_inference(
+            result, local_sample, unit, panel_unit, time, d, y, odds, fit_ps,
+            balance_penalty=balance_penalty if ps_method == "approximate" else 0.0,
+        )
 
     theta_hat = np.concatenate([gamma_hat, np.array([mu1_hat, mu0_hat])])
 
@@ -1286,6 +1538,7 @@ def _compute_dr_generic(
     compute_influence: bool,
     or_time_varying_slopes: bool = False,
     panel_unit: Optional[str] = None,
+    dr_normalization: str = "global",
 ) -> dict:
     """Doubly robust ATT-h estimator (generic logit + OLS specification).
 
@@ -1297,7 +1550,7 @@ def _compute_dr_generic(
         \\hat{\\tau}_h^{DR} = \\frac{1}{N_1}\\sum_{i:D_i=1}(Y_i - \\hat{m}_0(X_i))
             - \\frac{\\sum_{i:D_i=0} o_i (Y_i - \\hat{m}_0(X_i))}{\\sum_{i:D_i=0} o_i}
     """
-    if ps_with_time_fe:
+    if ps_with_time_fe or dr_normalization == "cohort":
         # A saturated time fixed effect is not finitely identified in a
         # calendar cell containing controls only. Such cells do not enter
         # the treated-entry ATT contrast and have population propensity zero.
@@ -1322,9 +1575,11 @@ def _compute_dr_generic(
         ps_clip,
         add_time_fe=ps_with_time_fe,
         time_varying_slopes=ps_time_varying_slopes,
+        verify_finite_mle=ps_time_varying_slopes or dr_normalization == "cohort",
     )
     fit_or, m0_hat = _fit_or_ols_controls(
-        local_sample, time, or_controls, time_varying_slopes=or_time_varying_slopes
+        local_sample, time, or_controls, time_varying_slopes=or_time_varying_slopes,
+        require_prediction_support=dr_normalization == "cohort",
     )
     X = np.asarray(fit_ps.exog, dtype=float)
     gamma_hat = np.asarray(fit_ps.params, dtype=float)
@@ -1332,7 +1587,10 @@ def _compute_dr_generic(
     resid = y - m0_hat
     odds = _safe_exp(X @ gamma_hat)
     mu1_hat = float(np.mean(resid[d == 1]))
-    lam = odds[d == 0]
+    adjusted_odds = odds
+    if dr_normalization == "cohort":
+        _, adjusted_odds, _ = _cohort_control_weights(local_sample, time, d, odds)
+    lam = adjusted_odds[d == 0]
     lam_sum = float(lam.sum())
     if lam_sum <= 1e-12:
         raise ValueError(
@@ -1346,9 +1604,10 @@ def _compute_dr_generic(
         "ps_dropped_columns": tuple(fit_ps.dropped_columns),
         "or_retained_columns": tuple(fit_or.column_names),
         "or_dropped_columns": tuple(fit_or.dropped_columns),
-        **_overlap_diagnostics(d, e_hat, odds),
+        **_overlap_diagnostics(d, e_hat, adjusted_odds),
     }
-    n_params = int(len(beta_hat) + len(gamma_hat) + 2)
+    n_target = local_sample[time].nunique() + 1 if dr_normalization == "cohort" else 2
+    n_params = int(len(beta_hat) + len(gamma_hat) + n_target)
 
     if not compute_influence:
         return {
@@ -1358,6 +1617,18 @@ def _compute_dr_generic(
             "n_inference_clusters": int(local_sample[unit].nunique()),
             **diagnostics,
         }
+
+    if dr_normalization == "cohort":
+        result = {
+            "estimate": tau_hat, "se": np.nan,
+            "n_moment_parameters": n_params,
+            "n_inference_rows": len(local_sample),
+            "n_inference_clusters": local_sample[unit].nunique(),
+            **diagnostics,
+        }
+        return _cohort_score_inference(
+            result, local_sample, unit, panel_unit, time, d, resid, odds, fit_ps, fit_or=fit_or,
+        )
 
     z_all = _build_exog_from_fit(fit_or, local_sample)
     theta_hat = np.concatenate([beta_hat, gamma_hat, np.array([mu1_hat, mu0_hat])])
@@ -1419,6 +1690,7 @@ def _compute_dr_improved(
     balance_penalty: float = 0.0,
     panel_unit: Optional[str] = None,
     outcome_regression: str = "wls",
+    dr_normalization: str = "global",
 ) -> dict:
     """Exact or approximate-tilting augmented ATT-h estimator.
 
@@ -1431,7 +1703,7 @@ def _compute_dr_improved(
     but the classical propensity-score robustness of DR-IPT additionally
     requires a vanishing-penalty sequence and regularity conditions.
     """
-    if ps_with_time_fe:
+    if ps_with_time_fe or dr_normalization == "cohort":
         # A saturated time fixed effect is not finitely identified in a
         # calendar cell containing controls only. Such cells do not enter
         # the treated-entry ATT contrast and have population propensity zero.
@@ -1471,6 +1743,7 @@ def _compute_dr_improved(
             or_controls,
             add_time_fe=True,
             time_varying_slopes=or_time_varying_slopes,
+            require_prediction_support=dr_normalization == "cohort",
         )
     else:
         fit_or, m0_hat = _fit_or_wls_controls(
@@ -1480,11 +1753,15 @@ def _compute_dr_improved(
             weights=odds,
             add_time_fe=True,
             time_varying_slopes=or_time_varying_slopes,
+            require_prediction_support=dr_normalization == "cohort",
         )
 
     resid = y - m0_hat
     mu1_hat = float(np.mean(resid[d == 1]))
-    lam = odds[d == 0]
+    adjusted_odds = odds
+    if dr_normalization == "cohort":
+        _, adjusted_odds, _ = _cohort_control_weights(local_sample, time, d, odds)
+    lam = adjusted_odds[d == 0]
     lam_sum = float(lam.sum())
     if lam_sum <= 1e-12:
         raise ValueError(
@@ -1504,14 +1781,14 @@ def _compute_dr_improved(
     )
     tau_ipt = float(
         np.mean(y[d == 1])
-        - np.dot(odds[d == 0], y[d == 0]) / np.sum(odds[d == 0])
+        - np.dot(lam, y[d == 0]) / lam_sum
     )
     beta_hat = np.asarray(fit_or.params, dtype=float)
     nested_difference = abs(tau_hat - tau_ipt)
     if nested_or_basis:
         treated_z_mean = np.mean(z_all[d == 1], axis=0)
         weighted_control_z_mean = np.average(
-            z_all[d == 0], axis=0, weights=odds[d == 0]
+            z_all[d == 0], axis=0, weights=lam
         )
         nested_basis_imbalance = (
             treated_z_mean - weighted_control_z_mean
@@ -1577,10 +1854,11 @@ def _compute_dr_improved(
         "tilting_or_weighted_condition": fit_or.weighted_design_condition,
         "tilting_or_min_relative_scale": fit_or.weighted_design_min_relative_scale,
         "tilting_or_solver": "weighted_centered_qr" if weighted_or else "ordinary_least_squares",
-        **_tilting_support_diagnostics(local_sample, time, ps_controls, d == 1, cluster_ids, odds),
-        **_overlap_diagnostics(d, e_hat, odds),
+        **_tilting_support_diagnostics(local_sample, time, ps_controls, d == 1, cluster_ids, adjusted_odds),
+        **_overlap_diagnostics(d, e_hat, adjusted_odds),
     }
-    n_params = int(len(beta_hat) + len(gamma_hat) + 2)
+    n_target = local_sample[time].nunique() + 1 if dr_normalization == "cohort" else 2
+    n_params = int(len(beta_hat) + len(gamma_hat) + n_target)
 
     result = {
         "estimate": tau_hat, "se": np.nan,
@@ -1591,6 +1869,11 @@ def _compute_dr_improved(
     }
     if not compute_influence:
         return result
+    if dr_normalization == "cohort":
+        return _cohort_score_inference(
+            result, local_sample, unit, panel_unit, time, d, resid, odds, fit_ps,
+            fit_or=fit_or, weighted_or=weighted_or, balance_penalty=balance_penalty,
+        )
     # The covariance needs variation among independent clusters on each
     # side. A secondary odds mass below machine precision cannot supply it.
     if diagnostics["tilting_treated_cluster_count"] < 2:
@@ -1697,6 +1980,7 @@ def _crossfit_design(
     time: str,
     controls: List[str],
     reference_mask: Optional[np.ndarray] = None,
+    add_time_fe: bool = True,
     time_varying_slopes: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[str, ...], Tuple[str, ...]]:
     """Build one fold's nuisance design using training data only."""
@@ -1704,7 +1988,7 @@ def _crossfit_design(
         response,
         time,
         controls,
-        add_time_fe=True,
+        add_time_fe=add_time_fe,
         time_varying_slopes=time_varying_slopes,
     )
     y_train_frame, X_train_frame = patsy.dmatrices(
@@ -1756,6 +2040,7 @@ def _select_crossfit_candidate(
     n_folds: int,
     seed: Optional[int],
     role: str,
+    add_time_fe: bool = True,
     time_varying_slopes: bool = False,
     pscore_trim: Optional[float] = None,
 ) -> tuple:
@@ -1786,7 +2071,8 @@ def _select_crossfit_candidate(
         available = len(held)
         # An unrestricted year effect is only estimable in represented years.
         # Use the same evaluation rows for every candidate in the role.
-        held = held.loc[held[time].isin(train[time])]
+        if add_time_fe:
+            held = held.loc[held[time].isin(train[time])]
         support = {
             "fold": fold,
             "training_clusters": int(train[unit].nunique()),
@@ -1805,6 +2091,7 @@ def _select_crossfit_candidate(
             continue
         y_train, features_train, features_held, _, _ = _crossfit_design(
             train, held, response=response, time=time, controls=controls,
+            add_time_fe=add_time_fe,
             time_varying_slopes=time_varying_slopes,
         )
         actual = held[response].to_numpy(dtype=float)
@@ -1873,6 +2160,8 @@ def _compute_dr_crossfit(
     or_learner,
     pscore_trim: Optional[float],
     compute_influence: bool,
+    ps_with_time_fe: bool = True,
+    ps_time_varying_slopes: bool = False,
     or_time_varying_slopes: bool = False,
     panel_unit: Optional[str] = None,
     ps_candidates=None,
@@ -1932,6 +2221,7 @@ def _compute_dr_crossfit(
             ps_template, inner_cv["propensity"][fold] = _select_crossfit_candidate(
                 train, unit=unit, time=time, controls=ps_controls, candidates=ps_candidates,
                 n_folds=inner_cv_folds, seed=fold_seed, role="propensity", pscore_trim=pscore_trim,
+                add_time_fe=ps_with_time_fe, time_varying_slopes=ps_time_varying_slopes,
             )
         or_template = or_learner
         if or_candidates is not None:
@@ -1959,6 +2249,8 @@ def _compute_dr_crossfit(
             response="D_local",
             time=time,
             controls=ps_controls,
+            add_time_fe=ps_with_time_fe,
+            time_varying_slopes=ps_time_varying_slopes,
         )
         ps_retained[fold], ps_dropped[fold] = retained, dropped
         ps_model = fresh_learner(ps_template, role="propensity", fold=fold)
@@ -2101,6 +2393,16 @@ class DRLPDID:
     unweighted clean-control regression. Cross-fitting accepts
     one learner template or a named set of candidates per nuisance. The
     candidates are compared by grouped inner CV inside each outer fit.
+
+    Parametric propensity methods default to ``propensity_score="cohort_interacted"``.
+    Use ``"cohort_fe"`` for cohort intercepts with common slopes or
+    ``"pooled"`` for a single intercept and common slopes. Their default
+    ``dr_normalization="cohort"`` normalizes control weights by entry date.
+    The augmented parametric methods also default to cohort-interacted
+    outcome slopes. Other outcome slope choices remain independent of
+    the propensity specification.
+    Cross-fitting accepts the same propensity basis choices, defaults to
+    "cohort_fe", and uses the Chang score for every basis.
     ``pre_window`` and ``post_window`` follow the public ``diff-diff`` LP-DiD
     convention and default to 2 and 0. Passing both as ``None`` evaluates the
     largest data-supported event-time grid. ``horizons=(min_h, max_h)``
@@ -2138,7 +2440,9 @@ class DRLPDID:
         n_bootstrap: int = 999,
         min_bootstrap_success: float = 0.90,
         seed: Optional[int] = None,
-        or_slope_structure: str = "common",
+        propensity_score: Optional[str] = None,
+        dr_normalization: Optional[str] = None,
+        or_slope_structure: Optional[str] = None,
         history_policy: str = "diff_diff",
         left_censoring: str = "keep_as_control_after_L",
         or_training_support: str = "method_default",
@@ -2190,6 +2494,31 @@ class DRLPDID:
             )
         self.estimation_method = em
         self._family, self._ps_method = methods[em]
+        parametric_propensity = self._family in {"ipw", "dr"}
+        crossfit_method = self._family == "crossfit"
+        if not parametric_propensity and dr_normalization is not None:
+            raise ValueError(
+                "dr_normalization is available only for parametric propensity-based methods."
+            )
+        self.propensity_score = None
+        self.dr_normalization = None
+        if parametric_propensity or crossfit_method:
+            default_propensity = "cohort_interacted" if parametric_propensity else "cohort_fe"
+            self.propensity_score = (
+                default_propensity if propensity_score is None else str(propensity_score).strip().lower()
+            )
+            if self.propensity_score not in {"cohort_interacted", "cohort_fe", "pooled"}:
+                raise ValueError(
+                    "propensity_score must be 'cohort_interacted', 'cohort_fe', or 'pooled'."
+                )
+        elif propensity_score is not None:
+            raise ValueError("propensity_score is available only for propensity-based methods.")
+        if parametric_propensity:
+            self.dr_normalization = (
+                "cohort" if dr_normalization is None else str(dr_normalization).strip().lower()
+            )
+            if self.dr_normalization not in {"cohort", "global"}:
+                raise ValueError("dr_normalization must be 'cohort' or 'global'.")
         self.outcome_regression = None
         if em in {"dr-ipt", "dr-ab-ipt"}:
             self.outcome_regression = (
@@ -2263,7 +2592,6 @@ class DRLPDID:
                 )
             self.balance_penalty = 0.0
             self.balance_penalty_rate = None
-        crossfit_method = self._family == "crossfit"
         self.ps_candidates = None
         self.or_candidates = None
         self.inner_cv_folds = None
@@ -2549,7 +2877,10 @@ class DRLPDID:
                 )
             self.policy_window = (lo, hi)
 
-        self.or_slope_structure = str(or_slope_structure).lower()
+        default_or_slopes = "calendar_interacted" if self._family == "dr" else "common"
+        self.or_slope_structure = (
+            default_or_slopes if or_slope_structure is None else str(or_slope_structure).strip().lower()
+        )
         if self.or_slope_structure not in {"common", "calendar_interacted"}:
             raise ValueError(
                 "or_slope_structure must be 'common' or 'calendar_interacted'."
@@ -2643,8 +2974,8 @@ class DRLPDID:
         ):
             raise ValueError("outcome_change_lags must be a non-negative integer.")
         self.include_lagged_outcome_change = self.n_lagged_outcome_changes > 0
-        self.ps_with_time_fe = True
-        self.ps_time_varying_slopes = False
+        self.ps_with_time_fe = self.propensity_score in {"cohort_fe", "cohort_interacted"}
+        self.ps_time_varying_slopes = self.propensity_score == "cohort_interacted"
         self.ps_clip = None
         self.lag_covariates = False
         self.time_policy = "calendar"
@@ -2783,6 +3114,7 @@ class DRLPDID:
                 compute_influence,
                 balance_penalty=balance_penalty,
                 panel_unit=panel_unit,
+                dr_normalization=self.dr_normalization,
             )
         elif self._family == "crossfit":
             result = _compute_dr_crossfit(
@@ -2797,6 +3129,8 @@ class DRLPDID:
                 or_learner=self.or_learner,
                 pscore_trim=self.pscore_trim,
                 compute_influence=compute_influence,
+                ps_with_time_fe=self.ps_with_time_fe,
+                ps_time_varying_slopes=self.ps_time_varying_slopes,
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 panel_unit=panel_unit,
                 ps_candidates=self.ps_candidates,
@@ -2817,6 +3151,7 @@ class DRLPDID:
                 compute_influence,
                 or_time_varying_slopes=self.or_time_varying_slopes,
                 panel_unit=panel_unit,
+                dr_normalization=self.dr_normalization,
             )
         else:
             result = _compute_dr_improved(
@@ -2833,6 +3168,7 @@ class DRLPDID:
                 balance_penalty=balance_penalty,
                 panel_unit=panel_unit,
                 outcome_regression=self.outcome_regression,
+                dr_normalization=self.dr_normalization,
             )
 
         if self._ps_method == "approximate":
@@ -3488,8 +3824,10 @@ class DRLPDID:
             if self.rank_deficient_action == "warn":
                 warnings.warn(message, UserWarning, stacklevel=2)
 
+        from . import __version__
+
         metadata: dict = {
-            "package_version": "0.11.3",
+            "package_version": __version__,
             "estimator_identity": f"drlpdid_{self.estimation_method}",
             "estimator_label": {
                 "ra": "RA",
@@ -3628,6 +3966,8 @@ class DRLPDID:
             "covariance_estimator": "cluster_sandwich",
             "small_sample_correction": self.small_sample_correction,
             "reference_distribution": "student_t_G_minus_1",
+            "propensity_score": self.propensity_score,
+            "dr_normalization": self.dr_normalization,
             "or_slope_structure": self.or_slope_structure,
             "outcome_change_lags": n_change_lags,
             "outcome_level_lags": n_level_lags,

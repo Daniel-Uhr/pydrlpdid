@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.0
+
+- Expose three parametric propensity designs with cohort-interacted slopes as the default.
+- Normalize odds within cohort and aggregate by eligible treated entries by default.
+  The parametric augmented methods default to cohort-interacted outcome regressions.
+- Expose opt-in entry-date interactions and a pooled propensity feature basis
+  for `dr-crossfit`. Keep `propensity_score="cohort_fe"` as its default and use
+  the chosen feature basis for every candidate within a nuisance role.
+  DR-CrossFit retains the Chang score and grouped nested tuning.
+- Document the explicit settings for the 0.11.3 specification.
+
 ## 0.11.3
 
 - Refine the target solve when the initial analytic cluster sandwich fails

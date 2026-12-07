@@ -52,7 +52,8 @@ def test_approximate_methods_report_balance_overlap_and_conditional_inference(me
         assert diagnostic["tilting_penalized_score_error"] < 1e-8
         assert diagnostic["balance_unpenalized_max_abs_difference"] < 1e-8
         assert diagnostic["control_weight_ess"] > 0
-        assert "x" in diagnostic["balance_penalized_columns"]
+        columns = diagnostic["balance_penalized_columns"]
+        assert columns and all(name.endswith(":x") for name in columns)
 
 
 @pytest.mark.parametrize("method", ["ab-ipt", "dr-ab-ipt"])

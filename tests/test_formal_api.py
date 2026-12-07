@@ -61,7 +61,7 @@ class FormalAPITests(unittest.TestCase):
         self.assertIsNone(importlib.util.find_spec("pydrlpdid.efficient_drlpdid"))
 
     def test_version_and_constructor_are_narrow(self):
-        self.assertEqual(__version__, "0.11.3")
+        self.assertEqual(__version__, "0.12.0")
         parameters = set(inspect.signature(DRLPDID).parameters)
         self.assertEqual(
             parameters,
@@ -85,6 +85,8 @@ class FormalAPITests(unittest.TestCase):
                 "post_aggregation",
                 "outcome_change_lags",
                 "or_slope_structure",
+                "propensity_score",
+                "dr_normalization",
                 "history_policy",
                 "left_censoring",
                 "or_training_support",
@@ -291,7 +293,8 @@ class FormalAPITests(unittest.TestCase):
                 diagnostics["ipt_dript_nested_difference"],
                 diagnostics["ipt_dript_identity_tolerance"],
             )
-            self.assertIn("x_duplicate", diagnostics["ipt_dropped_columns"])
+            dropped_features = {name.rsplit(":", 1)[-1] for name in diagnostics["ipt_dropped_columns"]}
+            self.assertIn("x_duplicate", dropped_features)
         self.assertTrue(np.isfinite(differences).all())
         np.testing.assert_allclose(
             ipt.event_study.loc[supported, "estimate"].to_numpy(),
@@ -395,6 +398,7 @@ class TimeVaryingSlopeTests(unittest.TestCase):
         est = DRLPDID(
             estimation_method="dr-ipt", horizons=(-2, 2), post_window=(0, 2),
             post_aggregation="mean_horizons", inference="cluster",
+            propensity_score="cohort_fe",
             or_slope_structure="calendar_interacted",
         ).fit(**kwargs)
         flags = [d["ipt_dript_nested_basis"] for d in est.metadata["nuisance_diagnostics"].values()]

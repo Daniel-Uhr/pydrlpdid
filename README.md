@@ -1,4 +1,4 @@
-# pydrlpdid 0.11.3
+# pydrlpdid 0.12.0
 
 `pydrlpdid` estimates local-projection Difference-in-Differences effects for
 staggered absorbing adoption and sustained treatment switch-ins. The formal
@@ -12,16 +12,17 @@ approximate balancing, and cluster-cross-fitted orthogonal scores.
 
 ## Install
 
-To install this version from GitHub:
+To install the 0.12.0 source in the current directory, run `python -m pip install .`.
+Install the tagged GitHub release with
 
 ```bash
-python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.3"
+python -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.0"
 ```
 
 On Windows, `py -3.10` can be used to select Python 3.10 explicitly:
 
 ```powershell
-py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.11.3"
+py -3.10 -m pip install "git+https://github.com/Daniel-Uhr/pydrlpdid.git@v0.12.0"
 ```
 
 Alternatively, clone the project and install it from the repository folder:
@@ -92,6 +93,15 @@ convention. Propensity and doubly robust methods omit and report the overlap
 instead.
 
 ### Doubly robust LP-DiD
+
+Parametric propensity methods default to `propensity_score="cohort_interacted"`
+and `dr_normalization="cohort"`. The augmented methods also default to
+`or_slope_structure="calendar_interacted"`. Choose `propensity_score="cohort_fe"`
+for cohort intercepts and shared slopes or `propensity_score="pooled"`
+for a single intercept and shared slopes. See the
+[0.12.0 migration guide](MIGRATION_0.12.0.md) for assumptions and the
+exact settings to rerun previous specifications.
+For the learner-based method, see the separate [DR-CrossFit settings](#cross-fitted-dr-score).
 
 ```python
 from pydrlpdid import DRLPDID
@@ -377,6 +387,23 @@ the Chang (2020) panel score out of fold. Install the optional reference learner
 dependency with `python -m pip install -e ".[crossfit]"`, or provide compatible
 learners from another library.
 
+For `dr-crossfit`, `propensity_score` selects the calendar columns supplied to
+the propensity learner. A cohort is the entry date `g` in the local comparison,
+including the date of an eligible re-entry.
+
+| Propensity option | Calendar features supplied by the package |
+| --- | --- |
+| `"cohort_fe"` (default) | Entry-date indicators, as in earlier releases |
+| `"cohort_interacted"` | Entry-date indicators and their interactions with the propensity covariates |
+| `"pooled"` | The propensity design uses the supplied covariates with no automatic entry-date indicators or interactions |
+
+The setting supplies features to the learner. With a nonlinear learner, the
+entry-date indicators can already allow relationships to vary by date. Use
+`or_slope_structure="calendar_interacted"` to opt into outcome interactions
+separately from the default outcome basis with calendar indicators. The
+estimator evaluates the Chang (2020) score with its own event-share
+normalization. Passing `dr_normalization` to `dr-crossfit` raises an error.
+
 ```python
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.ensemble import HistGradientBoostingRegressor
@@ -449,10 +476,10 @@ result = DRLPDID(
 ```
 
 Fold selection must use only design support, never estimates or outcomes. A
-valid allocation keeps both local classes and every held-out calendar level in
-each relevant training complement. If no allocation satisfies this condition,
-reduce the fold count, simplify the time basis, or report the horizon as
-unsupported rather than searching for a favorable estimate.
+valid allocation keeps both local classes in the relevant training complements
+and represents the calendar levels needed by the chosen nuisance designs.
+If no allocation satisfies these conditions, reduce the fold count, simplify
+the time basis, or report the horizon as unsupported.
 
 ### Grouped nested validation for DR-CrossFit
 
@@ -465,23 +492,35 @@ Propensity candidates are scored by log loss. Outcome candidates are scored by
 mean squared prediction error among controls. The winner for each role is
 refitted on the corresponding outer training complement. Candidate settings
 must be specified independently of the outer held-out predictions.
+All candidates for a role use the same feature basis within each split.
+Specify the propensity and outcome calendar bases when constructing the
+estimator.
 
 ```python
-from sklearn.linear_model import Ridge
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from pydrlpdid import DRLPDID
-from pydrlpdid.learners import make_ridge_logit
+from pydrlpdid.learners import NaturalSplineRidge, make_ridge_logit
 
 result = DRLPDID(
     estimation_method="dr-crossfit",
+    propensity_score="cohort_interacted",
+    or_slope_structure="calendar_interacted",
+    inference="cluster",
     cross_fit_folds=3,
     cross_fit_seed=77,
     inner_cv_folds=2,
-    ps_candidates={"logit_01": make_ridge_logit(seed=77, C=0.1),
-                   "logit_1": make_ridge_logit(seed=77, C=1.0)},
-    or_candidates={"ridge_3": make_pipeline(StandardScaler(), Ridge(alpha=3)),
-                   "ridge_30": make_pipeline(StandardScaler(), Ridge(alpha=30))},
+    ps_candidates={
+        "ridge_logit": make_ridge_logit(seed=77, C=1.0),
+        "extra_trees": ExtraTreesClassifier(
+            n_estimators=100, max_depth=3, min_samples_leaf=10, random_state=77,
+        ),
+    },
+    or_candidates={
+        "spline_ridge": NaturalSplineRidge(spline_df=4, alpha=10.0),
+        "extra_trees": ExtraTreesRegressor(
+            n_estimators=100, max_depth=3, min_samples_leaf=10, random_state=77,
+        ),
+    },
 ).fit(df, outcome="y", unit="id", time="year", treatment="treated",
       covariates=["x1", "x2"], ylags=4)
 ```
@@ -492,8 +531,10 @@ procedure targets retrospective comparisons at observed dates, including
 staggered adoption. A chronological forecast exercise needs time-ordered
 splits based on the last date used by each horizon-specific outcome and by
 its features. It also needs a calendar representation that can predict dates
-absent from training. Generic row-wise cross-validation inside a supplied
-learner can mix the same panel unit across inner training and validation.
+absent from training. With treatment reversals, also account for the date at
+which eligibility of the treatment path is observed. Generic row-wise
+cross-validation inside a supplied learner can mix the same panel unit across
+inner training and validation.
 Grouped nested tuning supports `inference="cluster"` and
 `inference="multiplier"`. Paired cluster bootstrapping with tuning requires
 keeping all resampled copies of each source cluster together in the folds.
